@@ -7,13 +7,16 @@
 3) 문서 근거: rag.search + 근거 게이트(자료 간 불일치·시행 전·근거 부족).
 4) 답변: drafting.Body로 문장마다 출처를 붙인다. LLM이 켜져 있으면 같은 출처 안에서 다시 쓰고 인용을 검증한다.
 """
+import logging
 import re
 import statistics
 from datetime import date, timedelta
 
-from . import drafting, llm, places, rag, structured
+from . import drafting, law_mcp, llm, places, rag, structured
 from .drafting import Body, eok, josa
 from .embedding import embed
+
+log = logging.getLogger("mate.assistant")
 
 SEOUL_GU = ("종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구", "강북구", "도봉구", "노원구",
             "은평구", "서대문구", "마포구", "양천구", "강서구", "구로구", "금천구", "영등포구", "동작구", "관악구", "서초구",
@@ -522,6 +525,16 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     if f["first_home"] and not any("주택가격" in h["text"] for h in hits):
         hits += rag.search(conn, user.tenant_id, "생애최초 주택가격 9억 원 이하 주택 구입 대출 지원",
                            region=region, as_of=as_of, k=6, source_types=cfg["source_types"])
+    # 정책·법령 질문이면 법제처 법령 MCP에서 현행 조문(+ 시행 예정 개정)을 받아 근거에 더한다. 실패하면 빈 목록
+    if policy_q and "law" in cfg["source_types"]:
+        mcp_hits = law_mcp.fetch_hits(conn, q, as_of=as_of)
+        if mcp_hits:
+            hits = mcp_hits + hits
+            routes_extra = ["law_mcp"]
+        else:
+            routes_extra = []
+    else:
+        routes_extra = []
     if quote_id:
         quoted = drafting.get_chunk(conn, user.tenant_id, quote_id)
         if not quoted:
@@ -541,7 +554,7 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     refs = {l["id"]: drafting.trade_reference(conn, l) for l in listings}
     facts: dict[int, dict] = {}
     routes = (["listing"] if listing_intent else []) + (["trade"] if any(refs[l["id"]] for l in shown) else []) \
-        + (["document"] if doc_q else [])
+        + (["document"] if doc_q else []) + routes_extra
 
     # 1) 매물 (구조화 사실 + 현장 메모 + 단지를 언급한 사무소 자료)
     if listing_intent:
@@ -625,8 +638,11 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
                                for l in shown))
         if customer:
             context += f". 고객 조건: {drafting.cond_summary(customer)}"
-        drafting.llm_body(body, f"중개사의 질문에 대한 답변 (중개사 1인칭, 존댓말, 사실마다 출처 id): {q}", context)
-        generator = "anthropic"
+        try:  # 질문 검색은 LLM이 실패해도 규칙 기반 답변으로 계속한다 (llm_body는 실패하면 본문을 건드리지 않는다)
+            drafting.llm_body(body, f"중개사의 질문에 대한 답변 (중개사 1인칭, 존댓말, 사실마다 출처 id): {q}", context)
+            generator = llm.provider_name()
+        except llm.LLMUnavailable as e:
+            log.warning("질문 검색 LLM 실패, 규칙 기반 답변으로 대체: %s", e)
     if not policy_q and not quoted:  # 정책을 묻지 않았으면 답변에 쓴 자료에 걸린 경고만 붙인다
         gate["findings"] = [x for x in gate["findings"] if any(c in body.evidence for c in x["citations"])]
     drafting.apply_gate(body, gate)

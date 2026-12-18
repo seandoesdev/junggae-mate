@@ -377,6 +377,22 @@ CREATE TABLE IF NOT EXISTS entity_links (
 CREATE INDEX IF NOT EXISTS entity_links_tenant_idx ON entity_links (tenant_id, kind);
 
 -- 검색 추적 (설계서 14.3). 질문 원문은 넣지 않고 해시만 남긴다.
+-- LLM 호출 기록: 모델·토큰 수·응답 시간만 (질문 원문·고객 정보 없음). 요청 1건당 비용 산출용
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id                 BIGSERIAL PRIMARY KEY,
+  tenant_id          INT NOT NULL REFERENCES tenants(id),
+  user_id            INT REFERENCES users(id),
+  purpose            TEXT NOT NULL,          -- search | report
+  provider           TEXT NOT NULL,          -- factchat | anthropic
+  model              TEXT NOT NULL,
+  prompt_tokens      INT,
+  completion_tokens  INT,
+  latency_ms         INT NOT NULL,
+  ok                 BOOLEAN NOT NULL,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS llm_calls_tenant_idx ON llm_calls (tenant_id, created_at);
+
 CREATE TABLE IF NOT EXISTS retrieval_traces (
   id             BIGSERIAL PRIMARY KEY,
   tenant_id      INT NOT NULL REFERENCES tenants(id),

@@ -168,7 +168,8 @@ backend/
   app/rag.py              수집·청킹·임베딩, 권한 필터 → 하이브리드 검색 → 재정렬 → 근거 게이트
   app/chunking.py         법령(조문)/정책(절)/FAQ/사무소/기사별 청킹
   app/embedding.py        384차원 문자 n-gram 해싱 임베딩 (외부 의존 없음)
-  app/llm.py              Claude (선택). 실패하면 고객 자료 작성만 503
+  app/llm.py              아주LLM(FactChat, OpenAI 호환) / Anthropic(선택). 호출별 토큰 기록. 실패하면 고객 자료 작성만 503
+  app/law_mcp.py          법제처 공식 법령 MCP 클라이언트: 상황 검색 → 조문 → 시행 예정 개정을 법령 근거로
   app/public_data.py      실거래가 API 어댑터 (시간초과 + 회로 차단기)
   app/public_catalog.py   공공데이터포털 공통 키·페이지네이션·데이터셋 지원 현황
   app/public_sources.py   전월세·K-apt·건축물대장·지하철 정규화·멱등 저장·캐시 조회
@@ -201,9 +202,17 @@ e2e_app.py / test_workflow.py   브라우저 테스트
 
 ## LLM / 임베딩
 
-- MVP 생성 모델 제공 경로는 **아주LLM API**로 결정했습니다. 공식 API 사양 및 사용권한 확인 후 서버 어댑터를 구현합니다. 자세한 사항은 [API 확보 및 이용 조건](docs/API_ACCESS.md#4-아주llm-api-채택-결정)을 참고합니다.
-- 현재 구현에는 선택적 Anthropic 어댑터가 있으며, 아주LLM 연동 전까지 `LLM_PROVIDER=none`으로 규칙 기반 작성기를 사용합니다.
-- OpenAI 직접 API는 생성과 임베딩 모두 사용하지 않습니다. 임베딩은 현재 로컬 해싱 구현을 사용하며, 필요하면 BGE-M3로 변경하고 문서를 다시 인덱싱합니다.
+- 생성 모델은 **아주LLM(FactChat) 게이트웨이**를 씁니다. OpenAI 호환 `/chat/completions`이며 `.env`에 `LLM_PROVIDER=factchat`, `FACTCHAT_BASE_URL`, `FACTCHAT_API_KEY`, `FACTCHAT_MODEL`(기본 `claude-sonnet-5-5`, 목록은 `{BASE_URL}/models`)을 넣습니다. ([API 확보 및 이용 조건](docs/API_ACCESS.md#4-아주llm-api-채택-결정))
+- LLM은 코드가 찾은 근거 안에서 문장만 다시 쓰고, 결과는 코드가 출처 id로 검증합니다. 질문 검색은 LLM이 실패하면 규칙 기반 답변으로 계속하고, 고객 자료 작성만 503을 돌려줍니다. `LLM_PROVIDER=none`이면 규칙 기반 작성기만 씁니다.
+- 호출마다 모델·토큰 수·응답 시간을 `llm_calls` 테이블에 남깁니다(질문 원문·고객 정보 없음). 이번 달 합계는 `GET /api/ai/usage`의 `llm_usage`에서 봅니다.
+- 선택적 Anthropic 어댑터(`LLM_PROVIDER=anthropic`)는 남아 있지만 MVP 운영 설정에는 넣지 않습니다. OpenAI 직접 API는 생성과 임베딩 모두 사용하지 않습니다.
+
+### 법령: 법제처 공식 법령 MCP
+
+- 정책·법령 질문이면 백엔드가 `https://www.law.go.kr/lawmcp`(인증키 없음, 읽기 전용)를 직접 불러 **상황 검색 → 조문 전문 → 시행 예정 개정**을 받습니다(`backend/app/law_mcp.py`). LLM이 도구를 고르지 않습니다.
+- 받은 조문은 공용 법령 문서로 저장돼 다른 근거와 똑같이 근거 게이트·출처 각주·원문 보기를 거칩니다. 인용한 조문에 시행 예정 개정이 있으면 "시행 이후 적용 여부 다시 확인"으로 표시됩니다.
+- 질문의 전화번호·이메일은 지우고 보냅니다. 서버가 느리거나 오류면 60초간 부르지 않고 DB 문서만으로 답합니다. 끄려면 `LAW_MCP_ENABLED=0`.
+- 법제처 REST API 키(`LAW_GO_KR_OC`)는 필요 없습니다. 임베딩은 현재 로컬 해싱 구현을 사용하며, 필요하면 BGE-M3로 변경하고 문서를 다시 인덱싱합니다.
 
 ## 범위 밖
 

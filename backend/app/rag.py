@@ -11,7 +11,9 @@ from .embedding import EMBED_MODEL, embed
 
 AUTHORITY = {"law": 1, "policy": 2, "office": 3, "news": 4}
 TYPE_LABEL = {"law": "법령", "policy": "정책", "office": "사무소", "news": "기사", "data": "데이터"}
-POLICY_KEYWORDS = ("정책", "지원", "대출", "규제", "세금", "취득세", "법", "시행", "적용", "요건", "대상", "신고", "의무")
+POLICY_KEYWORDS = ("정책", "지원", "대출", "규제", "세금", "취득세", "법", "시행", "적용", "요건", "대상", "신고", "의무",
+                   # 임대차·중개 법령 질문 (법령 MCP로 조문을 붙인다)
+                   "갱신", "요구권", "임대차", "확정일자", "전입", "대항력", "우선변제", "중개보수", "과태료", "기한", "언제까지")
 
 
 def canonical_evidence(evidence: Mapping[str, Any]) -> dict[str, Any]:

@@ -21,6 +21,7 @@ import { ROUTE_NAME, TYPE_NAME } from "./store";
 type Usage = {
   today: string; month_start: string; month_total: number; today_total: number; mine_month: number;
   with_listings: number; avg_sources: number | null; reports_from_answers: number; llm_answers: number;
+  llm_usage?: { calls: number; prompt_tokens: number; completion_tokens: number };
   daily: { date: string; count: number }[];
   by_user: { name: string; count: number }[];
   by_source_type: { type: string; count: number }[];
@@ -84,7 +85,7 @@ export function UsagePage() {
   return (
     <AiPageShell
       title="사용량"
-      sub={<>{month} 질문 {u.month_total}건 · {lim ? `월 한도 ${lim}건 중 ${Math.max(lim - u.month_total, 0)}건 남음` : "월 한도 없음"} · 답변 방식 {u.llm_answers ? `Claude ${u.llm_answers}건` : "규칙 기반 문장틀"}</>}
+      sub={<>{month} 질문 {u.month_total}건 · {lim ? `월 한도 ${lim}건 중 ${Math.max(lim - u.month_total, 0)}건 남음` : "월 한도 없음"} · 답변 방식 {u.llm_answers ? `LLM ${u.llm_answers}건${u.llm_usage?.calls ? ` · 토큰 ${(u.llm_usage.prompt_tokens + u.llm_usage.completion_tokens).toLocaleString()}` : ""}` : "규칙 기반 문장틀"}</>}
       action={<a className="btn" href="#/ai/settings">한도·자료 설정</a>}
     >
       <div className="kpis">
