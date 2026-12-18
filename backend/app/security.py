@@ -68,12 +68,16 @@ def current_user(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -
     except jwt.PyJWTError:
         raise _unauthorized("토큰이 유효하지 않거나 만료되었습니다.")
     row = fetch_one(
-        """SELECT u.id, u.tenant_id, t.name AS tenant_name, u.name, u.email, u.role
+        """SELECT u.id, u.tenant_id, t.name AS tenant_name, u.name, u.email, u.role, u.password_changed_at
            FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.id = %s AND u.active""",
         (int(payload["sub"]),),
     )
     if not row:  # 없는 계정이거나 정지된 계정 → 기존 토큰도 바로 막힌다
         raise _unauthorized("정지되었거나 없는 계정입니다. 다시 로그인하세요.")
+    changed = row.pop("password_changed_at")
+    # 비밀번호를 바꾸기 전에 받은 토큰은 막는다 (iat는 초 단위라 같은 초에 받은 토큰까지는 허용)
+    if changed is not None and int(payload.get("iat", 0)) < int(changed.timestamp()):
+        raise _unauthorized("비밀번호가 바뀌었습니다. 다시 로그인하세요.")
     return CurrentUser(**row)
 
 

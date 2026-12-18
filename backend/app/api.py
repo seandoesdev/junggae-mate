@@ -11,7 +11,7 @@ from typing import Literal
 
 import psycopg
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from . import assistant, drafting, hood, llm, structured, public_catalog, public_data, public_sources, rag, vault, workflow
@@ -499,7 +499,7 @@ class PasswordIn(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
-@router.post("/auth/password", status_code=204)
+@router.post("/auth/password")
 def change_password(body: PasswordIn, user: CurrentUser = Depends(current_user)):
     """내 비밀번호 바꾸기. 처음 받은 비밀번호(시드·관리자가 만든 계정)를 운영 전에 바꾸는 데 쓴다.
     틀린 현재 비밀번호는 401이 아니라 400으로 돌려 화면이 로그아웃되지 않게 하고, 로그인과 같은 잠금 한도를 둔다"""
@@ -512,10 +512,12 @@ def change_password(body: PasswordIn, user: CurrentUser = Depends(current_user))
         if not row or not verify_password(body.current_password, row["password_hash"]):
             _login_guard(key, failed=True)
             raise HTTPException(400, "지금 비밀번호가 올바르지 않습니다.")
-        conn.execute("UPDATE users SET password_hash = %s WHERE id = %s", (hash_password(body.new_password), user.id))
+        conn.execute("UPDATE users SET password_hash = %s, password_changed_at = now() WHERE id = %s",
+                     (hash_password(body.new_password), user.id))
         record(conn, tenant_id=user.tenant_id, user_id=user.id, event="auth.password_changed", entity="user", entity_id=user.id)
     _login_guard(key, failed=False)
-    return Response(status_code=204)
+    # 다른 기기·탈취된 토큰은 모두 끊기고, 지금 화면은 새 토큰으로 이어서 쓴다
+    return {"access_token": create_token(user.id), "token_type": "bearer"}
 
 
 @router.get("/me")

@@ -445,6 +445,8 @@ ALTER TABLE customers ADD COLUMN IF NOT EXISTS privacy_consent_at TIMESTAMPTZ;
 -- 계정 정지: 정지된 계정은 로그인·기존 토큰 모두 막힌다
 ALTER TABLE users ADD COLUMN IF NOT EXISTS active      BOOLEAN NOT NULL DEFAULT true;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS disabled_at TIMESTAMPTZ;
+-- 비밀번호를 바꾼 시각. 그 전에 발급된 토큰은 더 쓸 수 없다
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
 
 -- 의뢰인(집주인·매도인·임대인). 한 사람이 여러 매물을 맡길 수 있다
 CREATE TABLE IF NOT EXISTS owners (

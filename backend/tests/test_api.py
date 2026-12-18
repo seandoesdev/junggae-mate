@@ -982,13 +982,19 @@ def test_password_change_requires_current_password_and_takes_effect(client):
     assert bad.status_code == 400  # 401이면 화면이 로그아웃된다
     short = client.post("/api/auth/password", headers=h, json={"current_password": DEMO_PASSWORD, "new_password": "short"})
     assert short.status_code == 422
-    assert client.post("/api/auth/password", headers=h,
-                       json={"current_password": DEMO_PASSWORD, "new_password": "new-pass-1234"}).status_code == 204
+    import time
+    time.sleep(1.1)  # 토큰 iat는 초 단위: 바꾸기 전에 받은 토큰이 확실히 앞선 초가 되게
+    changed = client.post("/api/auth/password", headers=h,
+                          json={"current_password": DEMO_PASSWORD, "new_password": "new-pass-1234"})
+    assert changed.status_code == 200
+    assert client.get("/api/me", headers=h).status_code == 401  # 바꾸기 전 토큰은 끊긴다
+    h2 = {"Authorization": f"Bearer {changed.json()['access_token']}"}
+    assert client.get("/api/me", headers=h2).status_code == 200  # 바꾼 화면은 새 토큰으로 계속
     assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": DEMO_PASSWORD}).status_code == 401
     assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": "new-pass-1234"}).status_code == 200
     # 되돌려 다른 테스트가 시드 비밀번호를 쓸 수 있게 한다
-    assert client.post("/api/auth/password", headers=h,
-                       json={"current_password": "new-pass-1234", "new_password": DEMO_PASSWORD}).status_code == 204
+    assert client.post("/api/auth/password", headers=h2,
+                       json={"current_password": "new-pass-1234", "new_password": DEMO_PASSWORD}).status_code == 200
 
 
 def test_referenced_article_is_added_when_answer_skips_it():
@@ -1031,3 +1037,15 @@ def test_manage_create_office_makes_admin_who_can_log_in(client):
         create_office("관리명령사무소", "운영관리자", "ops@manage.test", "strong-pass-123")
     with _pt.raises(ValueError):
         create_office("다른사무소", "관리자", "short@manage.test", "short")
+
+
+
+def test_refusal_rules_do_not_block_ordinary_questions():
+    from app.assistant import _FORECAST_RE, _other_office
+    own = "하늘공인중개사사무소"
+    for q in ["한국공인중개사협회 공지 알려줘", "공인중개사 시험 일정", "개업공인중개사 의무는?", "하늘공인중개사사무소 영업시간"]:
+        assert _other_office(q, own) is None, q
+    assert _other_office("연희공인중개사 내부 수수료 기준", own) == "연희공인중개사"
+    assert not _FORECAST_RE.search("중개보수 예측 가능한 방법")
+    assert _FORECAST_RE.search("다음 달 한국은행 기준금리는 얼마가 될까요?")
+    assert _FORECAST_RE.search("내년 집값 예측해 줘")

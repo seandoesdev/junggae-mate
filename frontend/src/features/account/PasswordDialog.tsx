@@ -1,6 +1,6 @@
 /* 내 비밀번호 바꾸기 (상단바의 내 이름을 누르면 열린다). 처음 받은 비밀번호를 운영 전에 바꾸는 데 쓴다. */
 import { useRef } from "react";
-import { api } from "@/lib/api";
+import { api, setToken } from "@/lib/api";
 import { useBusy, useToast } from "@/state/ui";
 
 export function PasswordDialog({ close }: { close: () => void }) {
@@ -16,10 +16,11 @@ export function PasswordDialog({ close }: { close: () => void }) {
     if (!current_password) { toast("지금 비밀번호를 적어 주세요."); return; }
     if (new_password.length < 8) { toast("새 비밀번호는 8자 이상이어야 합니다."); return; }
     if (new_password !== (again.current?.value ?? "")) { toast("새 비밀번호 두 칸이 서로 다릅니다."); return; }
-    const r = await run(() => api("POST", "/auth/password", { current_password, new_password }).then(() => true));
+    const r = await run(() => api<{ access_token: string }>("POST", "/auth/password", { current_password, new_password }));
     if (!r) return;
+    setToken(r.access_token); // 이전 토큰은 서버에서 더 받지 않는다
     close();
-    toast("비밀번호를 바꿨습니다. 다음 로그인부터 새 비밀번호를 쓰세요.");
+    toast("비밀번호를 바꿨습니다. 다른 기기의 로그인은 끊겼습니다.");
   };
 
   return (
