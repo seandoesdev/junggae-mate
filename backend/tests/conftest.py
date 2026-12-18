@@ -12,6 +12,9 @@ with psycopg.connect(_base, autocommit=True) as conn:
     conn.execute("DROP DATABASE IF EXISTS mate_test WITH (FORCE)")
     conn.execute("CREATE DATABASE mate_test")
 os.environ["DATABASE_URL"] = _test
+# 테스트는 외부 LLM·법령 MCP를 부르지 않는다 (.env에 아주LLM 키가 있어도). 필요한 테스트는 가짜 응답으로 켠다
+os.environ["LLM_PROVIDER"] = "none"
+os.environ["LAW_MCP_ENABLED"] = "0"
 # CORS: 화면을 다른 주소(Cloudflare 등)에서 내려주는 배포를 흉내 낸다 (test_api.py의 CORS 테스트)
 os.environ["CORS_ORIGINS"] = "https://app.example.test, https://admin.example.test/"
 os.environ["CORS_ORIGIN_REGEX"] = r"^https://[a-z0-9-]+\.preview\.example\.test$"

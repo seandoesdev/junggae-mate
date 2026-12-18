@@ -470,7 +470,7 @@ def draft_compare(conn, user, customer: dict, listing_ids: list[int] | None) -> 
         context = f"고객 조건: {cond_summary(customer)}. 매물: " + "; ".join(
             f"{l['label']} {l['title']} {price_text(l, mode)} {l['area_m2']:g}㎡" for l in ls)
         llm_body(body, "고객에게 보낼 매물 비교 의견 (중개사 1인칭, 존댓말, 사실마다 출처 id)", context)
-        generator = "anthropic"
+        generator = llm.provider_name()
 
     # 2) 정책·절차 (문서 근거 검색 + 근거 게이트, 결정론적으로 덧붙임)
     gate_status, gate_messages = "ok", []

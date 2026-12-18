@@ -8,11 +8,16 @@ class Settings:
     database_url: str = os.getenv("DATABASE_URL", "postgresql://mate:mate@db:5432/mate")
     jwt_secret: str = os.getenv("JWT_SECRET", "dev-only-change-me")
     jwt_ttl_minutes: int = int(os.getenv("JWT_TTL_MINUTES", "480"))
-    # anthropic | none. none이면 규칙 기반(template) 초안 생성기를 사용한다.
-    llm_provider: str = os.getenv("LLM_PROVIDER", "anthropic" if os.getenv("ANTHROPIC_API_KEY") else "none")
+    # factchat(아주LLM) | anthropic | none. none이면 규칙 기반(template) 초안 생성기를 사용한다.
+    # 값을 비우면 none이다 — API 키만 있다고 외부 LLM을 자동으로 켜지 않는다 (MVP 운영 설정은 명시적으로 고른다)
+    llm_provider: str = (os.getenv("LLM_PROVIDER") or "none").strip().lower()
     llm_model: str = os.getenv("LLM_MODEL", "claude-opus-5-5")
     llm_timeout: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "40"))
     anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
+    # 아주LLM(FactChat) 게이트웨이: OpenAI 호환. 예) https://factchat-cloud.mindlogic.ai/v1/gateway
+    factchat_base_url: str = os.getenv("FACTCHAT_BASE_URL", "").strip().rstrip("/")
+    factchat_api_key: str = os.getenv("FACTCHAT_API_KEY", "").strip()
+    factchat_model: str = (os.getenv("FACTCHAT_MODEL") or "claude-sonnet-5-5").strip()
     data_go_kr_key: str = os.getenv("DATA_GO_KR_SERVICE_KEY", "")
     external_timeout: float = float(os.getenv("EXTERNAL_TIMEOUT_SECONDS", "8"))
     raw_dir: Path = Path(os.getenv("RAW_DOCS_DIR", "/data/raw"))
@@ -32,6 +37,9 @@ class Settings:
     # 네이버 클라우드 Maps 애플리케이션의 Client ID. 화면의 지도 스크립트(ncpKeyId)에 그대로 실리는 공개 값이다.
     # 짝인 NAVER_CLIENT_SECRET은 서버 전용 REST API(지오코딩 등)용이라 화면에 내보내지 않는다
     naver_client_id: str = os.getenv("NAVER_CLIENT_ID", "").strip()
+    # 법제처 공식 법령 MCP (인증키 없음, 읽기 전용). 정책·법령 질문에 현행 조문을 근거로 붙인다 (law_mcp.py)
+    law_mcp_enabled: bool = os.getenv("LAW_MCP_ENABLED", "1") == "1"
+    law_mcp_url: str = os.getenv("LAW_MCP_URL", "https://www.law.go.kr/lawmcp").strip()
     # 연락처·출입 정보 암호화 키 (Fernet). 비우면 JWT_SECRET에서 파생한 키를 쓴다 (vault.py)
     data_encryption_key: str = os.getenv("DATA_ENCRYPTION_KEY", "").strip()
 

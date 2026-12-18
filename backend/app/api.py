@@ -862,10 +862,11 @@ def edit_deal(deal_id: int, body: DealEditIn, user: CurrentUser = Depends(curren
 
 @router.post("/customers/{cid}/reports", status_code=201)
 def create_report(cid: int, body: ReportIn, request: Request, user: CurrentUser = Depends(current_user)):
-    with tx() as conn:
+    with tx() as conn, llm.usage_scope() as calls:
         customer = _customer(conn, user, cid)
         rid = _guard(workflow.create_report, conn, user, customer, body.kind,
                      listing_ids=body.listing_ids, question=body.question, quote_id=body.quote_id, drop=body.drop)
+        hood.record_llm_calls(conn, user, "report", calls)
         return _report(conn, user, rid, request)
 
 
@@ -931,9 +932,10 @@ def shared_report(token: str):
 @router.post("/search")
 def search(body: SearchIn, user: CurrentUser = Depends(current_user)):
     """질문 하나로 매물·실거래가·법령·정책·사무소 자료·기사를 함께 찾아 답변 초안과 맞는 매물을 돌려준다."""
-    with tx() as conn:
+    with tx() as conn, llm.usage_scope() as calls:
         result = _guard(hood.ask, conn, user, body.q, drop=body.drop, session_id=body.session_id,
                         exclude_types=body.exclude_types)
+        hood.record_llm_calls(conn, user, "search", calls)
         record(conn, tenant_id=user.tenant_id, user_id=user.id, event="search.asked", entity="ai_session",
                entity_id=result["session_id"],
                payload={"generator": result["generator"], "listings": [l["id"] for l in result["listings"]],
@@ -968,7 +970,8 @@ def ai_settings(user: CurrentUser = Depends(current_user)):
         s = hood.get_settings(conn, user.tenant_id)
         used = hood.month_count(conn, user.tenant_id)
     return {**s, "month_used": used, "can_edit": user.role == "admin",
-            "llm": {"enabled": llm.is_enabled(), "model": llm.settings.llm_model if llm.is_enabled() else None}}
+            "llm": {"enabled": llm.is_enabled(), "provider": llm.provider_name() if llm.is_enabled() else None,
+                    "model": llm.model_name() if llm.is_enabled() else None}}
 
 
 @router.put("/ai/settings")
@@ -1178,7 +1181,7 @@ def public_config():
 @router.get("/health")
 def health():
     status = {"status": "ok", "db": "ok", "vector": "ok",
-              "llm": f"anthropic:{llm.settings.llm_model}" if llm.is_enabled() else "disabled (규칙 기반 초안)"}
+              "llm": f"{llm.provider_name()}:{llm.model_name()}" if llm.is_enabled() else "disabled (규칙 기반 초안)"}
     try:
         row = fetch_one("SELECT count(*) AS n FROM pg_extension WHERE extname = 'vector'")
         status["vector"] = "ok" if row and row["n"] else "missing"
