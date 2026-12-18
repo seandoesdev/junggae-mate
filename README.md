@@ -149,6 +149,28 @@ PUBLIC_BASE_URL=https://api-junggae-mate.kro.kr
 CORS_ORIGINS=https://junggae-mate.kro.kr,https://junggae-mate.pages.dev
 ```
 
+### 운영 모드로 처음 띄우기
+
+운영 서버의 `.env`에는 아래를 더 둔다. `APP_ENV=production`이면 약한 `JWT_SECRET`(32자 미만·예시값), 빈 `DATA_ENCRYPTION_KEY`,
+`SEED_ON_START=1`, 비밀번호가 아직 `demo1234`인 데모 계정 중 하나라도 있으면 **앱이 시작을 거부**한다.
+
+```bash
+APP_ENV=production
+SEED_ON_START=0                    # 데모 사무소·계정·매물을 만들지 않는다
+SIGNUP_ENABLED=0                   # 사무소 가입을 직접 받을 때만 1
+JWT_SECRET=<openssl rand -base64 48>
+DATA_ENCRYPTION_KEY=<openssl rand -base64 32>
+```
+
+새 DB에는 계정이 없으므로 첫 사무소와 관리자를 서버에서 만든다. 비밀번호는 명령줄 인자로 받지 않고 두 번 묻는다.
+처음 만든 사무소가 tenant 1이 되어 `PLATFORM_TENANT_ID`(기본 1)와 맞고, 법령·정책 같은 **공개 자료 업로드**는 이 사무소 관리자만 할 수 있다.
+
+```bash
+docker compose exec app python -m app.manage create-office --office "하늘공인중개사사무소" --name "홍길동" --email admin@example.com
+```
+
+그 뒤 관리자가 **사무소** 화면에서 중개사 계정을 만들고, 각자 상단바의 이름을 눌러 비밀번호를 바꾼다.
+
 그다음 화면에 API 주소를 알려 준다: `cd frontend && npx wrangler pages secret put API_URL --project-name junggae-mate` → `https://api-junggae-mate.kro.kr` 입력 후 `npm run deploy`.
 
 ## 구조

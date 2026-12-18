@@ -22,7 +22,9 @@ log = logging.getLogger("mate.public_data")
 # 포털이 잠깐 내는 오류(게이트웨이 시간 초과, 빈 응답, 5xx, 연결 끊김)는 같은 요청을 다시 보내면 대개 성공한다
 # 포털 게이트웨이가 바쁠 때는 요청의 절반가량이 곧바로 빈 응답이나 시간 초과로 돌아온다(2026-12 실측).
 # 페이지가 여러 개인 수집(건축물대장 14쪽 등)도 끝까지 받도록 페이지마다 넉넉히 다시 보낸다
-RETRY_ATTEMPTS = 8
+RETRY_ATTEMPTS = 25            # 한 페이지 최대 시도 (빈 응답은 0.1초 만에 와서 여러 번 보내도 짧다)
+RETRY_PAGE_SECONDS = 40.0      # 한 페이지에 쓰는 시간 상한
+RETRY_TOTAL_SECONDS = 100.0    # 수집 한 번 전체 상한 (nginx proxy_read_timeout 120s 안쪽)
 RETRY_BACKOFF_SECONDS = 0.5
 RETRY_BACKOFF_MAX = 2.0
 _TRANSIENT = re.compile(r"SERVICETIMEOUT|서비스 연결실패|해석하지 못했습니다|LIMITED_NUMBER_OF_SERVICE_REQUESTS_PER_SECOND")
@@ -186,9 +188,10 @@ def _parse_json(response: httpx.Response) -> tuple[list[dict[str, Any]], int | N
     return items, total, len(items)
 
 
-def _fetch_page(http: httpx.Client, spec, query: dict) -> tuple[list[dict[str, Any]], int | None, int]:
-    """한 페이지를 받아 해석한다. 일시적인 포털 오류는 RETRY_ATTEMPTS번까지 다시 시도하고,
+def _fetch_page(http: httpx.Client, spec, query: dict, deadline: float) -> tuple[list[dict[str, Any]], int | None, int]:
+    """한 페이지를 받아 해석한다. 일시적인 포털 오류는 페이지 시간 상한·전체 상한 안에서 다시 시도하고,
     인증·요청 조건 오류처럼 다시 보내도 같은 결과인 오류는 바로 올린다."""
+    page_deadline = min(deadline, time.monotonic() + RETRY_PAGE_SECONDS)
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         try:
             response = http.get(spec.endpoint, params=query)
@@ -205,13 +208,14 @@ def _fetch_page(http: httpx.Client, spec, query: dict) -> tuple[list[dict[str, A
         except (httpx.TransportError, PublicDataError) as exc:
             reason = _redact(str(exc) or exc.__class__.__name__)
             transient = isinstance(exc, httpx.TransportError) or "서버 오류" in reason or bool(_TRANSIENT.search(reason))
-            if not transient or attempt == RETRY_ATTEMPTS:
+            wait = min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_SECONDS * attempt)
+            if not transient or attempt == RETRY_ATTEMPTS or time.monotonic() + wait >= page_deadline:
                 log.warning("공공데이터 %s 호출 실패 (%d/%d회): %s", spec.dataset_id, attempt, RETRY_ATTEMPTS, reason)
                 if not transient:
                     raise
                 raise PublicDataUnavailable(f"공공데이터포털 일시 오류: {reason}") from exc
             log.debug("공공데이터 %s 일시 오류, 다시 시도 (%d/%d회): %s", spec.dataset_id, attempt, RETRY_ATTEMPTS, reason)
-            time.sleep(min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_SECONDS * attempt))
+            time.sleep(wait)
     raise AssertionError("unreachable")
 
 
@@ -248,6 +252,7 @@ def fetch_dataset(
     owns_client = client is None
     http = client or httpx.Client(timeout=settings.external_timeout)
     rows: list[dict[str, Any]] = []
+    deadline = time.monotonic() + RETRY_TOTAL_SECONDS
     try:
         for page_no in range(1, max_pages + 1):
             query = {
@@ -256,7 +261,7 @@ def fetch_dataset(
                 "pageNo": page_no,
                 "numOfRows": page_size,
             }
-            page_rows, total, count = _fetch_page(http, spec, query)
+            page_rows, total, count = _fetch_page(http, spec, query, deadline)
             rows.extend(page_rows)
             # 포털이 요청한 numOfRows보다 적게 주는 서비스가 있다(건축물대장은 페이지당 100건 상한).
             # 페이지 번호×요청 크기로 끝을 판단하면 뒤쪽 자료를 놓치므로, 실제로 받은 건수로 판단한다

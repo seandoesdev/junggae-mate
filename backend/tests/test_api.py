@@ -1018,3 +1018,16 @@ def test_answer_sentence_prefers_the_limit_clause_for_limit_questions():
             "임대차계약 또는 약정한 차임이나 보증금의 증액이 있은 후 1년 이내에는 하지 못한다. ② 제1항에 따른 증액청구는 약정한 "
             "차임이나 보증금의 20분의 1의 금액을 초과하지 못한다.")
     assert "20분의 1" in _answer_sentence(art7, "주택 임대차 갱신 때 보증금 증액 청구 한도는 법으로 얼마인가요?")
+
+
+def test_manage_create_office_makes_admin_who_can_log_in(client):
+    import pytest as _pt
+    from app.manage import create_office
+    r = create_office("관리명령사무소", "운영관리자", "Ops@Manage.test", "strong-pass-123")
+    assert r["email"] == "ops@manage.test"
+    login = client.post("/api/auth/login", json={"email": "ops@manage.test", "password": "strong-pass-123"})
+    assert login.status_code == 200 and login.json()["user"]["role"] == "admin"
+    with _pt.raises(ValueError):
+        create_office("관리명령사무소", "운영관리자", "ops@manage.test", "strong-pass-123")
+    with _pt.raises(ValueError):
+        create_office("다른사무소", "관리자", "short@manage.test", "short")
