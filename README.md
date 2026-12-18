@@ -11,11 +11,14 @@
 ## 실행 (Docker)
 
 ```bash
-cp .env.example .env          # 선택: ANTHROPIC_API_KEY, DATA_GO_KR_SERVICE_KEY, JWT_SECRET
+cp .env.example .env          # DATA_GO_KR_SERVICE_KEY, JWT_SECRET 등 설정
+# .env에 LLM_PROVIDER=none을 명시 (아주LLM 연동 전)
 docker compose up -d --build
 ```
 
 ### 공공데이터 API 키
+
+2026-12-18 기준 신청·승인 조건과 MVP 대응은 [외부 API 확보 및 이용 조건](docs/API_ACCESS.md)을 참고합니다.
 
 공공데이터포털에서 승인된 API들은 `.env`의 `DATA_GO_KR_SERVICE_KEY` **한 값**을 함께 사용합니다. 포털에 표시되는 Encoding 키와 Decoding 키 중 어느 쪽이든 넣을 수 있으며, 키를 코드나 Git에 커밋하지 않습니다.
 
@@ -39,7 +42,7 @@ python scripts/smoke_public_data_live.py
 
 - 현행법령 본문(`15057358`): 국가법령정보 공동활용에서 발급받은 기관 ID를 `LAW_GO_KR_OC`에 입력
 - VWorld 지도·공간정보(`15058805`): VWorld 개발자센터의 `VWORLD_API_KEY`와 신청 시 등록한 `VWORLD_API_DOMAIN`을 함께 입력
-- 도로명주소 검색·좌표: 도로명주소 개발자센터에서 발급받은 `JUSO_API_KEY` 입력
+- 도로명주소 검색: 도로명주소 개발자센터에서 발급받은 `JUSO_API_KEY` 입력. 좌표제공 API는 별도 승인키와 연동 방식 확정이 필요합니다.
 
 핵심 매물 업무는 이 별도 설정이 없어도 동작합니다.
 
@@ -198,9 +201,9 @@ e2e_app.py / test_workflow.py   브라우저 테스트
 
 ## LLM / 임베딩
 
-- `ANTHROPIC_API_KEY`가 없으면 문장 틀에 매물 데이터와 문서 조각을 채우는 **규칙 기반 작성기**로 동작합니다.
-- 키를 설정하면 Claude(`LLM_MODEL`, 기본 `claude-opus-5-5`)가 의견 문단을 씁니다. 이때도 출처 검증과 근거 게이트 항목은 서버가 결정론적으로 덧붙입니다.
-- 임베딩은 MVP용 해싱 임베딩입니다. 바꾸려면 `embedding.py`를 교체하고 문서를 다시 인덱싱합니다.
+- MVP 생성 모델 제공 경로는 **아주LLM API**로 결정했습니다. 공식 API 사양 및 사용권한 확인 후 서버 어댑터를 구현합니다. 자세한 사항은 [API 확보 및 이용 조건](docs/API_ACCESS.md#4-아주llm-api-채택-결정)을 참고합니다.
+- 현재 구현에는 선택적 Anthropic 어댑터가 있으며, 아주LLM 연동 전까지 `LLM_PROVIDER=none`으로 규칙 기반 작성기를 사용합니다.
+- OpenAI 직접 API는 생성과 임베딩 모두 사용하지 않습니다. 임베딩은 현재 로컬 해싱 구현을 사용하며, 필요하면 BGE-M3로 변경하고 문서를 다시 인덱싱합니다.
 
 ## 범위 밖
 
