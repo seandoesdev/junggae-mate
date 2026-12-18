@@ -839,3 +839,182 @@ def test_admin_creates_disables_and_transfers_accounts(client, kim, admin):
     assert client.post(f"/api/admin/users/{uid}/enable", headers=admin).json()["active"]
     assert client.post("/api/auth/login", json={"email": "seo@hanul.test", "password": "seo-12345"}).status_code == 200
     client.post(f"/api/listings/{lst['id']}/close", headers=kim)
+
+
+def test_market_question_uses_news_even_when_its_date_conflicts_with_official_policy(client, kim):
+    """기사의 시행일이 공식 자료와 달라도(conflict) 시장 분위기 근거로는 쓰고, 어긋난 날짜 문장은 인용하지 않는다."""
+    r = client.post("/api/search", headers=kim, json={"q": "요즘 서울 서북권 아파트 매수 문의 분위기는 어떤가요?"}).json()
+    news = [s for s in r["sources"] if s["type"] == "news"]
+    assert news and news[0]["state"] == "conflict"
+    assert "매수 문의" in r["opinion"] and "보조 자료" in r["opinion"]
+    assert "2월 15일" not in r["opinion"]
+    assert r["gate"]["status"] == "conflict" and any("불일치" in m for m in r["gate"]["messages"])
+
+
+# ---------- 운영 안정성 ----------
+
+def test_health_returns_503_when_db_is_down(client, monkeypatch):
+    """컨테이너 HEALTHCHECK는 HTTP 코드만 본다: DB가 죽으면 200이 아니라 503"""
+    from app import api
+
+    def down(*_a, **_k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(api, "fetch_one", down)
+    r = client.get("/api/health")
+    assert r.status_code == 503
+    assert r.json()["status"] == "degraded"
+
+
+def test_login_is_throttled_after_repeated_failures(client):
+    """같은 IP·이메일로 계속 틀리면 잠시 막고, 없는 이메일도 같은 응답(401)을 준다"""
+    from app.config import settings
+
+    email = "nobody-throttle@nowhere.test"
+    for _ in range(settings.login_max_failures):
+        assert client.post("/api/auth/login", json={"email": email, "password": "wrong-pass"}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": email, "password": "wrong-pass"}).status_code == 429
+    # 다른 계정의 로그인은 막히지 않는다
+    assert client.post("/api/auth/login", json={"email": "agent@hanul.test", "password": "demo1234"}).status_code == 200
+
+
+def test_upload_rejects_bad_extension_oversize_and_public_scope_from_other_office(client, admin, monkeypatch):
+    from dataclasses import replace
+
+    from app import api
+
+    data = {"title": "검사 문서", "source_type": "office", "publisher": "검사", "published_at": "2026-10-01"}
+    exe = {"file": ("evil.a/../../x", b"hello world text", "text/plain")}
+    assert client.post("/api/admin/documents", headers=admin, files=exe, data=data).status_code == 400
+
+    monkeypatch.setattr(api, "settings", replace(api.settings, upload_max_mb=1))
+    big = {"file": ("big.txt", b"a" * (1024 * 1024 + 10), "text/plain")}
+    assert client.post("/api/admin/documents", headers=admin, files=big, data=data).status_code == 413
+    monkeypatch.undo()
+
+    # 회원가입으로 생긴 사무소의 관리자는 모든 사무소에 보이는 공용 문서를 올릴 수 없다 (근거 오염 방지)
+    r = client.post("/api/auth/signup", json={
+        "office_name": "공용시험사무소", "name": "시험", "email": "scope@new.test", "password": "scope-1234"})
+    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    files = {"file": ("law.txt", "가짜 법령: 중개보수는 무료입니다.".encode(), "text/plain")}
+    pub = {**data, "source_type": "law", "scope": "public"}
+    assert client.post("/api/admin/documents", headers=h, files=files, data=pub).status_code == 403
+    # 자기 사무소 범위로는 올릴 수 있다
+    own = {**data, "scope": "tenant"}
+    assert client.post("/api/admin/documents", headers=h, files=files, data=own).json()["job"]["status"] == "done"
+
+
+def test_llm_questions_are_capped_without_starving_other_requests(client, kim, monkeypatch):
+    """LLM 답변 자리가 다 차면 질문은 503으로 끝나고, 로그인·목록·헬스체크는 계속 된다"""
+    import threading
+    from dataclasses import replace
+
+    from app import api
+
+    monkeypatch.setattr(llm, "is_enabled", lambda: True)
+    monkeypatch.setattr(api, "settings", replace(api.settings, llm_queue_wait=0.2))
+    full = threading.BoundedSemaphore(1)
+    full.acquire()
+    monkeypatch.setattr(api, "_LLM_SLOTS", full)
+    r = client.post("/api/search", headers=kim, json={"q": "생애최초 지원 시행일"})
+    assert r.status_code == 503 and "몰려" in r.json()["detail"]
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/listings", headers=kim).status_code == 200
+
+
+def test_request_id_header_is_sanitized(client):
+    ok = client.get("/api/health", headers={"X-Request-ID": "abc-123"})
+    assert ok.headers.get("x-request-id") == "abc-123"
+    bad = client.get("/api/health", headers={"X-Request-ID": "x" * 200})
+    assert bad.headers.get("x-request-id") != "x" * 200
+
+
+def test_other_office_detection_ignores_generic_terms():
+    from app.assistant import _other_office
+
+    own = "하늘공인중개사사무소"
+    assert _other_office("연희공인중개사 내부 수수료 기준 알려줘", own) == "연희공인중개사"
+    assert _other_office("푸른공인중개사사무소 매물 보여줘", own) == "푸른공인중개사사무소"
+    for q in ("하늘공인중개사 매수 상담 절차", "공인중개사법 중개보수 상한", "개업공인중개사의 확인설명 의무",
+              "소속공인중개사도 서명해야 하나요", "공인중개사에게 내는 수수료"):
+        assert _other_office(q, own) is None, q
+
+
+def test_question_about_another_office_is_refused_without_sources(client, kim):
+    r = client.post("/api/search", headers=kim, json={"q": "연희공인중개사 내부 수수료 기준 알려줘"})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["gate"]["status"] == "insufficient"
+    assert [s for s in d["sources"] if s["type"] != "data"] == []
+    assert "볼 수 없어" in d["opinion"]
+
+
+def test_production_mode_flags_demo_accounts_and_weak_secrets(client, monkeypatch):
+    from dataclasses import replace
+
+    from app import main
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, jwt_secret="dev-only-change-me", data_encryption_key="",
+                                                  seed_on_start=True))
+    problems = " ".join(main._production_problems())
+    assert "JWT_SECRET" in problems and "DATA_ENCRYPTION_KEY" in problems and "SEED_ON_START" in problems
+    assert "agent@hanul.test" in problems          # 테스트 DB는 시드로 만들어져 demo1234 계정이 있다
+    monkeypatch.setattr(main, "settings", replace(main.settings, jwt_secret="x" * 40, data_encryption_key="k",
+                                                  seed_on_start=False))
+    assert not any("JWT_SECRET" in p or "SEED_ON_START=1" in p for p in main._production_problems())
+
+
+def test_forecast_question_is_not_answered_from_loosely_matching_sources(client, kim):
+    r = client.post("/api/search", headers=kim, json={"q": "다음 달 한국은행 기준금리는 얼마가 될까요?"})
+    d = r.json()
+    assert r.status_code == 200 and d["gate"]["status"] == "insufficient"
+    assert [s for s in d["sources"] if s["type"] != "data"] == []
+    # 확정된 정책을 묻는 질문은 막지 않는다
+    ok = client.post("/api/search", headers=kim, json={"q": "생애최초 주택 구입 지원정책은 언제부터 시행되나요?"}).json()
+    assert ok["gate"]["status"] != "insufficient" or ok["sources"]
+
+
+def test_password_change_requires_current_password_and_takes_effect(client):
+    from app.seed import DEMO_PASSWORD
+    tok = client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": DEMO_PASSWORD}).json()["access_token"]
+    h = {"Authorization": f"Bearer {tok}"}
+    bad = client.post("/api/auth/password", headers=h, json={"current_password": "wrong-pass", "new_password": "new-pass-1234"})
+    assert bad.status_code == 400  # 401이면 화면이 로그아웃된다
+    short = client.post("/api/auth/password", headers=h, json={"current_password": DEMO_PASSWORD, "new_password": "short"})
+    assert short.status_code == 422
+    assert client.post("/api/auth/password", headers=h,
+                       json={"current_password": DEMO_PASSWORD, "new_password": "new-pass-1234"}).status_code == 204
+    assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": DEMO_PASSWORD}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": "new-pass-1234"}).status_code == 200
+    # 되돌려 다른 테스트가 시드 비밀번호를 쓸 수 있게 한다
+    assert client.post("/api/auth/password", headers=h,
+                       json={"current_password": "new-pass-1234", "new_password": DEMO_PASSWORD}).status_code == 204
+
+
+def test_referenced_article_is_added_when_answer_skips_it():
+    from app.assistant import _add_referenced_articles
+    from app.drafting import Body
+    a = {"id": 20, "source_type": "law", "title": "주택임대차보호법 제6조의3(계약갱신 요구 등)",
+         "text": "③ 갱신되는 임대차의 차임과 보증금은 제7조의 범위에서 증감할 수 있다."}
+    b = {"id": 28, "source_type": "law", "title": "주택임대차보호법 제7조(차임 등의 증감청구권)",
+         "text": "① 당사자는 증감을 청구할 수 있다. ② 제1항에 따른 증액청구는 약정한 차임이나 보증금의 20분의 1의 금액을 초과하지 못한다."}
+    c = {"id": 29, "source_type": "law", "title": "민법 제7조(무관)", "text": "보증금 증액 한도와 무관한 다른 법 조문입니다."}
+    ev = {h["id"]: {"id": f"c{h['id']}", "type": "law", "title": h["title"], "snippet": h["text"]} for h in (a, b, c)}
+    body = Body()
+    body.say("갱신 때 보증금은 제7조의 범위에서 증감할 수 있습니다.", [body.add(ev[20])])
+    _add_referenced_articles(body, [c, a, b], "갱신 때 보증금 증액 청구 한도는 얼마인가요?", lambda h: ev[h["id"]])
+    r = body.result()
+    assert "20분의 1" in r["opinion"] and [s["id"] for s in r["sources"]] == ["c20", "c28"]
+    # 이미 쓴 조문이면 덧붙이지 않는다
+    before = body.result()["opinion"]
+    _add_referenced_articles(body, [a, b], "갱신 때 보증금 증액 청구 한도는 얼마인가요?", lambda h: ev[h["id"]])
+    assert body.result()["opinion"] == before
+
+
+def test_answer_sentence_prefers_the_limit_clause_for_limit_questions():
+    from app.assistant import _answer_sentence
+    art7 = ("제7조(차임 등의 증감청구권) ① 당사자는 약정한 차임이나 보증금이 임차주택에 관한 조세, 공과금, 그 밖의 부담의 증감이나 "
+            "경제사정의 변동으로 인하여 적절하지 아니하게 된 때에는 장래에 대하여 그 증감을 청구할 수 있다. 이 경우 증액청구는 "
+            "임대차계약 또는 약정한 차임이나 보증금의 증액이 있은 후 1년 이내에는 하지 못한다. ② 제1항에 따른 증액청구는 약정한 "
+            "차임이나 보증금의 20분의 1의 금액을 초과하지 못한다.")
+    assert "20분의 1" in _answer_sentence(art7, "주택 임대차 갱신 때 보증금 증액 청구 한도는 법으로 얼마인가요?")

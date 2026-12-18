@@ -148,6 +148,29 @@ def _article(row: dict) -> dict:
     return call_tool("get_article", args)  # mst·ef_yd 없이 부르면 현행 시행본
 
 
+_REF_RE = re.compile(r"제(\d+)조(?:의(\d+))?")
+MAX_REFERENCED = 2
+
+
+def _referenced(row: dict, text: str, have: set) -> list[dict]:
+    """1위 조문이 같은 법의 다른 조문을 가리키면(예: '제7조의 범위에서') 그 조문도 근거로 가져온다.
+    검색 순위가 흔들려 핵심 조문(증액 한도 등)이 빠지는 일을 막는다. 다른 법령(「민법」 제…)·시행령(영 제…)은 따라가지 않는다."""
+    out = []
+    for m in _REF_RE.finditer(text):
+        before = text[max(0, m.start() - 3):m.start()]
+        if "」" in before or before.endswith(("영 ", "영", "규칙 ")):
+            continue
+        ident = (row["law_id"], m.group(1), m.group(2) or "")
+        if ident in have:
+            continue
+        have.add(ident)
+        out.append({"law_id": row["law_id"], "조문번호": m.group(1), "가지번호": m.group(2) or "",
+                    "법령명": row.get("법령명", ""), "조문": m.group(0)})
+        if len(out) >= MAX_REFERENCED:
+            break
+    return out
+
+
 def _upcoming(law_id: str) -> dict:
     return call_tool("get_upcoming_changes", {"law_id": law_id})
 
@@ -192,6 +215,11 @@ def fetch_hits(conn, query: str, *, as_of: date) -> list[dict]:
             return []
         with ThreadPoolExecutor(max_workers=4) as ex:
             arts = list(ex.map(_article, rows))
+            have = {(r["law_id"], str(r["조문번호"]), str(r.get("가지번호") or "")) for r in rows}
+            refs = _referenced(rows[0], article_text(arts[0]), have) if arts and arts[0] else []
+            if refs:
+                rows = rows + refs
+                arts = arts + list(ex.map(_article, refs))
             law_ids = list(dict.fromkeys(r["law_id"] for r in rows))
             upcoming = dict(zip(law_ids, ex.map(_upcoming, law_ids)))
     except (LawMCPError, httpx.HTTPError, ValueError, KeyError) as e:

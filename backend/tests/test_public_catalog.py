@@ -129,3 +129,71 @@ def test_subway_parses_json_response():
     assert rows == [
         {"subwayStationId": "MTR123", "subwayStationName": "공덕", "subwayRouteName": "5호선"}
     ]
+
+
+_OK = ("<response><header><resultCode>00</resultCode></header>"
+       "<body><items><item><aptNm>A</aptNm></item></items><totalCount>1</totalCount></body></response>")
+_TIMEOUT = ("<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICETIMEOUT_ERROR</errMsg>"
+            "<returnAuthMsg>서비스 연결실패 에러</returnAuthMsg></cmmMsgHeader></OpenAPI_ServiceResponse>")
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(public_catalog.time, "sleep", lambda _s: None)
+
+
+def test_transient_portal_errors_are_retried(no_sleep):
+    replies = iter([httpx.Response(200, text=_TIMEOUT), httpx.Response(200, text=""), httpx.Response(200, text=_OK)])
+    calls = []
+
+    def handler(_request):
+        calls.append(1)
+        return next(replies)
+
+    with client_for(handler) as client:
+        rows = public_catalog.fetch_dataset("15126468", {"LAWD_CD": "11440", "DEAL_YMD": "202609"},
+                                            service_key="k", client=client)
+    assert [r["aptNm"] for r in rows] == ["A"] and len(calls) == 3
+
+
+def test_transient_errors_give_up_after_limit_and_key_errors_are_not_retried(no_sleep, caplog):
+    calls = []
+
+    def flaky(request):
+        calls.append(1)
+        raise httpx.ConnectError("boom", request=request)
+
+    with client_for(flaky) as client, pytest.raises(public_catalog.PublicDataUnavailable):
+        public_catalog.fetch_dataset("15126468", {"LAWD_CD": "11440", "DEAL_YMD": "202609"},
+                                     service_key="secret-key-value", client=client)
+    assert len(calls) == public_catalog.RETRY_ATTEMPTS
+    assert "secret-key-value" not in caplog.text
+
+    calls.clear()
+
+    def bad_key(_request):
+        calls.append(1)
+        return httpx.Response(200, text="<OpenAPI_ServiceResponse><cmmMsgHeader><errMsg>SERVICE KEY IS NOT REGISTERED ERROR."
+                                        "</errMsg></cmmMsgHeader></OpenAPI_ServiceResponse>")
+
+    with client_for(bad_key) as client, pytest.raises(public_catalog.PublicDataError, match="SERVICE KEY"):
+        public_catalog.fetch_dataset("15126468", {"LAWD_CD": "11440", "DEAL_YMD": "202609"}, service_key="k", client=client)
+    assert len(calls) == 1
+
+
+def test_pagination_follows_rows_actually_returned_when_portal_caps_page_size():
+    """건축물대장처럼 numOfRows를 무시하고 페이지당 상한(여기선 2건)으로 주는 서비스도 끝까지 모은다"""
+    names = ["A", "B", "C", "D", "E"]
+
+    def handler(request):
+        q = parse_qs(request.url.query.decode())
+        page = int(q["pageNo"][0])
+        chunk = names[(page - 1) * 2: page * 2]
+        items = "".join(f"<item><aptNm>{n}</aptNm></item>" for n in chunk)
+        return httpx.Response(200, text=f"<response><header><resultCode>00</resultCode></header>"
+                                        f"<body><items>{items}</items><totalCount>5</totalCount></body></response>")
+
+    with client_for(handler) as client:
+        rows = public_catalog.fetch_dataset("15126468", {"LAWD_CD": "11440", "DEAL_YMD": "202609"},
+                                            service_key="k", page_size=10, client=client)
+    assert [r["aptNm"] for r in rows] == names

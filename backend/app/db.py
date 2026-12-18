@@ -8,7 +8,8 @@ from psycopg_pool import ConnectionPool
 
 from .config import settings
 
-pool = ConnectionPool(settings.database_url, min_size=1, max_size=10, open=False, kwargs={"row_factory": dict_row})
+pool = ConnectionPool(settings.database_url, min_size=1, max_size=settings.db_pool_max, timeout=settings.db_pool_timeout,
+                      open=False, kwargs={"row_factory": dict_row})
 
 SCHEMA_PATH = Path(__file__).resolve().parents[1] / "sql" / "schema.sql"
 

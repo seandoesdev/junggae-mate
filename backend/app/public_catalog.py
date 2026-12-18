@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import logging
+import re
+import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -15,9 +18,27 @@ import httpx
 
 from .config import settings
 
+log = logging.getLogger("mate.public_data")
+# 포털이 잠깐 내는 오류(게이트웨이 시간 초과, 빈 응답, 5xx, 연결 끊김)는 같은 요청을 다시 보내면 대개 성공한다
+# 포털 게이트웨이가 바쁠 때는 요청의 절반가량이 곧바로 빈 응답이나 시간 초과로 돌아온다(2026-12 실측).
+# 페이지가 여러 개인 수집(건축물대장 14쪽 등)도 끝까지 받도록 페이지마다 넉넉히 다시 보낸다
+RETRY_ATTEMPTS = 8
+RETRY_BACKOFF_SECONDS = 0.5
+RETRY_BACKOFF_MAX = 2.0
+_TRANSIENT = re.compile(r"SERVICETIMEOUT|서비스 연결실패|해석하지 못했습니다|LIMITED_NUMBER_OF_SERVICE_REQUESTS_PER_SECOND")
+
+
+def _redact(text: str) -> str:
+    """오류 문장에 요청 URL이 섞여도 서비스 키는 남기지 않는다"""
+    return re.sub(r"(?i)(servicekey=)[^&\s'\"]+", r"\1***", text)
+
 
 class PublicDataError(RuntimeError):
     """공공데이터 설정, 명세 또는 원격 응답 오류."""
+
+
+class PublicDataUnavailable(PublicDataError):
+    """다시 시도해도 포털이 응답하지 않았다 (시간 초과·빈 응답·5xx). 요청 조건이 아니라 포털 상태 문제"""
 
 
 @dataclass(frozen=True)
@@ -165,6 +186,35 @@ def _parse_json(response: httpx.Response) -> tuple[list[dict[str, Any]], int | N
     return items, total, len(items)
 
 
+def _fetch_page(http: httpx.Client, spec, query: dict) -> tuple[list[dict[str, Any]], int | None, int]:
+    """한 페이지를 받아 해석한다. 일시적인 포털 오류는 RETRY_ATTEMPTS번까지 다시 시도하고,
+    인증·요청 조건 오류처럼 다시 보내도 같은 결과인 오류는 바로 올린다."""
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            response = http.get(spec.endpoint, params=query)
+            if response.status_code >= 500:
+                raise PublicDataError(f"공공데이터 API 서버 오류 {response.status_code}")
+            if spec.response_format == "json":
+                parsed = _parse_json(response)
+            else:
+                parsed = _parse_xml(response.text)
+            response.raise_for_status()
+            return parsed
+        except httpx.HTTPStatusError as exc:
+            raise PublicDataError(f"공공데이터 API 호출 실패: HTTP {exc.response.status_code}") from exc
+        except (httpx.TransportError, PublicDataError) as exc:
+            reason = _redact(str(exc) or exc.__class__.__name__)
+            transient = isinstance(exc, httpx.TransportError) or "서버 오류" in reason or bool(_TRANSIENT.search(reason))
+            if not transient or attempt == RETRY_ATTEMPTS:
+                log.warning("공공데이터 %s 호출 실패 (%d/%d회): %s", spec.dataset_id, attempt, RETRY_ATTEMPTS, reason)
+                if not transient:
+                    raise
+                raise PublicDataUnavailable(f"공공데이터포털 일시 오류: {reason}") from exc
+            log.debug("공공데이터 %s 일시 오류, 다시 시도 (%d/%d회): %s", spec.dataset_id, attempt, RETRY_ATTEMPTS, reason)
+            time.sleep(min(RETRY_BACKOFF_MAX, RETRY_BACKOFF_SECONDS * attempt))
+    raise AssertionError("unreachable")
+
+
 def fetch_dataset(
     dataset_id: str,
     params: dict[str, str | int],
@@ -206,19 +256,18 @@ def fetch_dataset(
                 "pageNo": page_no,
                 "numOfRows": page_size,
             }
-            response = http.get(spec.endpoint, params=query)
-            if spec.response_format == "json":
-                page_rows, total, count = _parse_json(response)
-            else:
-                page_rows, total, count = _parse_xml(response.text)
-            response.raise_for_status()
+            page_rows, total, count = _fetch_page(http, spec, query)
             rows.extend(page_rows)
-            if total is not None and page_no * page_size >= total:
+            # 포털이 요청한 numOfRows보다 적게 주는 서비스가 있다(건축물대장은 페이지당 100건 상한).
+            # 페이지 번호×요청 크기로 끝을 판단하면 뒤쪽 자료를 놓치므로, 실제로 받은 건수로 판단한다
+            if not page_rows or count == 0:
+                return rows
+            if total is not None and len(rows) >= total:
                 return rows
             if total is None and count < page_size:
                 return rows
-    except httpx.HTTPError as exc:
-        raise PublicDataError(f"공공데이터 API 호출 실패: {exc}") from exc
+            if total is not None and count < page_size and page_no == 1:
+                page_size = count  # 이후 페이지 번호는 포털이 실제로 쓰는 크기 기준으로 넘긴다
     finally:
         if owns_client:
             http.close()

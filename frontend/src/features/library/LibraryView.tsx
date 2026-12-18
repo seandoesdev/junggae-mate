@@ -272,12 +272,17 @@ export default function LibraryView(_: ViewProps) {
 function AddDocDialog({ close, onDone }: { close: () => void; onDone: (r: { first_chunk: string }) => void }) {
   const toast = useToast();
   const [busy, run] = useBusy();
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
-  const [region, setRegion] = useState("");
+  // 제출 순간 입력칸의 값을 직접 읽는다: 붙여넣고 곧바로 누르면 상태가 아직 반영되지 않아 빈 값으로 검사될 수 있다
+  const title = useRef<HTMLInputElement>(null);
+  const text = useRef<HTMLTextAreaElement>(null);
+  const region = useRef<HTMLInputElement>(null);
 
   const ok = async () => {
-    const body = { title: title.trim(), text: text.trim(), region: region.trim() || null };
+    const body = {
+      title: title.current?.value.trim() ?? "",
+      text: text.current?.value.trim() ?? "",
+      region: region.current?.value.trim() || null,
+    };
     if (!body.title || body.text.length < 5) { toast("제목과 내용을 적어 주세요."); return; }
     const r = await run(() => api<{ first_chunk: string }>("POST", "/documents", body));
     if (!r) return;
@@ -292,11 +297,11 @@ function AddDocDialog({ close, onDone }: { close: () => void; onDone: (r: { firs
       <p className="muted lib-dlg-note">
         우리 사무소에서만 보이며, 질문 검색과 고객 자료의 근거로 바로 쓰입니다. 단지 이름을 적으면 그 단지 매물을 찾을 때 함께 봅니다.
       </p>
-      <label>제목<input id="doc-title" maxLength={200} placeholder="예: 용강리버뷰 단지 확인 내용" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>제목<input id="doc-title" maxLength={200} placeholder="예: 용강리버뷰 단지 확인 내용" ref={title} /></label>
       <label>내용<textarea id="doc-text" rows={8} maxLength={20000}
         placeholder="예: 용강리버뷰 아파트는 2026년 학구도 기준 용강초 배정 구역입니다(교육지원청 확인, 2026-10)."
-        value={text} onChange={(e) => setText(e.target.value)} /></label>
-      <label>지역 (선택)<input id="doc-region" maxLength={30} placeholder="예: 마포구" value={region} onChange={(e) => setRegion(e.target.value)} /></label>
+        ref={text} /></label>
+      <label>지역 (선택)<input id="doc-region" maxLength={30} placeholder="예: 마포구" ref={region} /></label>
       <div className="btns">
         <button type="button" className="btn" data-act="close-dialog">취소</button>
         <button type="button" className="btn btn--main" data-act="add-doc-ok" disabled={busy} onClick={ok}>추가</button>

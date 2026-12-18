@@ -6,6 +6,8 @@ import { SPRING_SNAPPY } from "@/lib/motion";
 import type { Page } from "@/lib/router";
 import { hoodPanel, useHoodPanel } from "@/state/hood";
 import { useSession, useUser } from "@/state/session";
+import { useUi } from "@/state/ui";
+import { PasswordDialog } from "@/features/account/PasswordDialog";
 
 const Ind = () => <motion.span layoutId="nav-ind" className="nav-ind" transition={SPRING_SNAPPY} aria-hidden="true" />;
 
@@ -13,6 +15,7 @@ export function Topbar({ page }: { page: Page }) {
   const user = useUser();
   const { logout } = useSession();
   const panel = useHoodPanel();
+  const { openDialog } = useUi();
   const active = page === "report" ? "customers" : page;
   const link = (to: Page, label: string) => (
     <a href={`#/${to}`} data-nav={to} className={active === to ? "is-active" : undefined}>
@@ -56,7 +59,10 @@ export function Topbar({ page }: { page: Page }) {
         >
           <SparkIcon /><span>Ask Hood</span>
         </motion.button>
-        <span className="who-name" id="me-name">{user.name}{user.role === "admin" ? " (관리자)" : ""}</span>
+        <button type="button" className="who-name" id="me-name" data-act="change-password" title="비밀번호 바꾸기"
+          onClick={() => openDialog((close) => <PasswordDialog close={close} />)}>
+          {user.name}{user.role === "admin" ? " (관리자)" : ""}
+        </button>
         <button type="button" className="logout" data-act="logout" onClick={logout}>로그아웃</button>
       </span>
     </header>

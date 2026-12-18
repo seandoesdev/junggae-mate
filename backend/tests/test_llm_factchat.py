@@ -103,3 +103,29 @@ def test_llm_body_drops_unknown_citations_and_moves_unsupported_claims(factchat,
     drafting.llm_body(body, "과제", "문맥")
     assert body.opinion == ["근거 있음[c1]"]
     assert body.to_check == ["근거 없음"]
+
+
+def test_factchat_uses_zero_temperature_and_retries_once_on_bad_json(factchat, monkeypatch):
+    bodies = []
+    replies = iter([_ok("JSON이 아닌 답"), _ok('{"claims": [{"text": "5%", "status": "verified", "citations": ["c1"]}]}')])
+
+    def fake_post(url, headers, json, timeout):
+        bodies.append(json)
+        return next(replies)
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+
+    claims = llm.generate_claims("과제", "문맥", [{"id": "c1", "type": "law", "title": "법", "snippet": "원문"}])
+    assert claims[0]["text"] == "5%"
+    assert len(bodies) == 2 and all(b["temperature"] == 0 for b in bodies)
+
+
+def test_factchat_does_not_retry_connection_errors(factchat, monkeypatch):
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append(1)
+        raise httpx.ConnectError("down")
+    monkeypatch.setattr(llm.httpx, "post", fake_post)
+    with pytest.raises(llm.LLMUnavailable):
+        llm.generate_claims("과제", "문맥", [])
+    assert len(calls) == 1

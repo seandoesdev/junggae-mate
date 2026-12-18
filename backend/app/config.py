@@ -13,6 +13,8 @@ class Settings:
     llm_provider: str = (os.getenv("LLM_PROVIDER") or "none").strip().lower()
     llm_model: str = os.getenv("LLM_MODEL", "claude-opus-5-5")
     llm_timeout: float = float(os.getenv("LLM_TIMEOUT_SECONDS", "40"))
+    # 근거만으로 사실을 적는 초안이므로 무작위성을 끈다 (같은 질문·근거면 같은 답, 물은 수치를 빠뜨리는 흔들림 감소)
+    llm_temperature: float = float(os.getenv("LLM_TEMPERATURE", "0"))
     anthropic_api_key: str = os.getenv("ANTHROPIC_API_KEY", "")
     # 아주LLM(FactChat) 게이트웨이: OpenAI 호환. 예) https://factchat-cloud.mindlogic.ai/v1/gateway
     factchat_base_url: str = os.getenv("FACTCHAT_BASE_URL", "").strip().rstrip("/")
@@ -42,6 +44,23 @@ class Settings:
     law_mcp_url: str = os.getenv("LAW_MCP_URL", "https://www.law.go.kr/lawmcp").strip()
     # 연락처·출입 정보 암호화 키 (Fernet). 비우면 JWT_SECRET에서 파생한 키를 쓴다 (vault.py)
     data_encryption_key: str = os.getenv("DATA_ENCRYPTION_KEY", "").strip()
+    # DB 연결 풀. 연결을 못 받으면 이 시간(초) 뒤 503으로 끝낸다 (기본 30초 대기는 화면이 멈춘 것처럼 보인다)
+    db_pool_max: int = int(os.getenv("DB_POOL_MAX", "20"))
+    db_pool_timeout: float = float(os.getenv("DB_POOL_TIMEOUT_SECONDS", "10"))
+    # 외부 LLM을 부르는 요청(질문·고객 자료)의 동시 실행 수. 답변을 기다리는 동안 DB 연결을 쥐고 있으므로
+    # 풀보다 작게 두어 로그인·목록 같은 다른 요청이 늘 연결을 받게 한다. 자리가 안 나면 대기 후 503
+    llm_max_concurrent: int = int(os.getenv("LLM_MAX_CONCURRENT", "6"))
+    llm_queue_wait: float = float(os.getenv("LLM_QUEUE_WAIT_SECONDS", "20"))
+    # 관리자 문서 업로드 최대 크기(MB). nginx를 거치지 않고 8000번으로 바로 올려도 적용된다
+    upload_max_mb: int = int(os.getenv("UPLOAD_MAX_MB", "20"))
+    # 모든 사무소에 보이는 공용 문서(scope=public)를 올릴 수 있는 운영 사무소 id. 회원가입으로 생긴 사무소의
+    # 관리자가 다른 사무소의 근거를 오염시키지 못하게 한다 (시드의 첫 사무소가 1)
+    platform_tenant_id: int = int(os.getenv("PLATFORM_TENANT_ID", "1"))
+    # 로그인 실패 제한: 같은 IP·이메일로 이 횟수만큼 틀리면 잠시 막는다
+    login_max_failures: int = int(os.getenv("LOGIN_MAX_FAILURES", "8"))
+    login_lock_seconds: int = int(os.getenv("LOGIN_LOCK_SECONDS", "600"))
+    # production이면 위험한 설정(기본 JWT 비밀값, 암호화 키 없음, 시연 데이터 켬, demo1234 계정)으로는 시작하지 않는다
+    app_env: str = (os.getenv("APP_ENV") or "development").strip().lower()
 
 
 settings = Settings()
