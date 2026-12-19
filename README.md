@@ -191,6 +191,23 @@ docker compose exec app python -m app.manage bootstrap-public --only documents  
 - `bootstrap-public`의 기본 목록과 별도로 `rag-refresh`가 뉴스·정책을 회차 종료 3시간 뒤 다시 수집한다. 법령 MCP(`LAW_MCP_ENABLED=1`)는 주요 실무 질문을 약 하루마다 조회하고, 정책·법령 질문 때도 조회해 받은 조문을 공용 문서로 저장한다.
 - 매물·의뢰인·사무소 내부 자료는 각 사무소가 화면에서 등록한다.
 
+**주기 적재 (서버 cron)**: 새 달 실거래가·전월세와 목록에 추가한 문서를 받도록 매일 한 번 돌린다.
+같은 문서는 다시 넣지 않고 공공데이터는 갱신만 하므로 매일 돌려도 쌓이지 않는다.
+
+```bash
+crontab -e
+15 4 * * * /opt/junggae-mate/deploy/cron/refresh-public.sh >> /var/log/junggae-mate-refresh.log 2>&1
+```
+
+경로는 서버의 저장소 위치로 바꾼다. 새 정책 문서는 `public.json`에 URL을 더하고 커밋·`git pull`하면 다음 실행에 들어간다.
+
+**시연용 샘플 (선택)**: 수업·시연처럼 실제 매물 없이 화면을 보여 줘야 하면, 기존 사무소에 샘플 매물·의뢰인·고객·거래·사무소 자료를 넣는다.
+샘플은 모두 그 관리자가 담당하고 설명에 '시연용 샘플'이 붙는다. 공용 문서·공공데이터에는 섞지 않는다.
+
+```bash
+docker compose exec app python -m app.manage seed-demo --email admin@example.com
+```
+
 적재 뒤에는 운영 골든셋으로 확인한다(운영 계정 비밀번호는 명령줄이 아니라 환경변수로).
 
 ```bash

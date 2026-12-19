@@ -125,3 +125,26 @@ def test_run_public_data_uses_collectors_and_counts_failures(database):
     assert ("trades", "11440", "202611") in calls and ("trades", "11440", "202610") in calls
     assert (public_sources.RENT_DATASET, {"LAWD_CD": "11440", "DEAL_YMD": "202611"}) in calls
     assert (public_sources.BUILDING_DATASET, {"sigunguCd": "11440", "bjdongCd": "10100"}) in calls
+
+
+def test_seed_demo_fills_existing_office_without_touching_public_data(database):
+    """운영의 기존 사무소에 시연 샘플을 넣는다. 공용 문서·공공데이터는 그대로이고, 다시 실행해도 중복되지 않는다"""
+    from app import db
+    from app.manage import create_office
+    from app.seed import LISTINGS_T1, RENTALS_T1, seed_demo
+
+    create_office("시연준비사무소", "관리자", "demo-admin@office.test", "strong-pass-123")
+    with db.pool.connection() as conn:
+        public_before = conn.execute("SELECT count(*) AS n FROM documents WHERE tenant_id IS NULL").fetchone()["n"]
+        trades_before = conn.execute("SELECT count(*) AS n FROM apt_trades").fetchone()["n"]
+    r = seed_demo("Demo-Admin@office.test")
+    assert r["created"] and r["listings"] == len(LISTINGS_T1) + len(RENTALS_T1)
+    assert r["customers"] >= 7 and r["deals"] >= 13 and r["documents"] >= 1
+    with db.pool.connection() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM documents WHERE tenant_id IS NULL").fetchone()["n"] == public_before
+        assert conn.execute("SELECT count(*) AS n FROM apt_trades").fetchone()["n"] == trades_before
+        owners = conn.execute("SELECT DISTINCT agent_id FROM listings WHERE tenant_id = %s", (r["tenant_id"],)).fetchall()
+        assert len(owners) == 1  # 샘플 담당자는 그 관리자 한 명
+    assert seed_demo("demo-admin@office.test")["created"] is False
+    with pytest.raises(ValueError):
+        seed_demo("nobody@office.test")
