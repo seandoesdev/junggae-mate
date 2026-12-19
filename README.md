@@ -149,6 +149,28 @@ PUBLIC_BASE_URL=https://api-junggae-mate.kro.kr
 CORS_ORIGINS=https://junggae-mate.kro.kr,https://junggae-mate.pages.dev
 ```
 
+### 운영 모드로 처음 띄우기
+
+운영 서버의 `.env`에는 아래를 더 둔다. `APP_ENV=production`이면 약한 `JWT_SECRET`(32자 미만·예시값), 빈 `DATA_ENCRYPTION_KEY`,
+`SEED_ON_START=1`, 비밀번호가 아직 `demo1234`인 데모 계정 중 하나라도 있으면 **앱이 시작을 거부**한다.
+
+```bash
+APP_ENV=production
+SEED_ON_START=0                    # 데모 사무소·계정·매물을 만들지 않는다
+SIGNUP_ENABLED=0                   # 사무소 가입을 직접 받을 때만 1
+JWT_SECRET=<openssl rand -base64 48>
+DATA_ENCRYPTION_KEY=<openssl rand -base64 32>
+```
+
+새 DB에는 계정이 없으므로 첫 사무소와 관리자를 서버에서 만든다. 비밀번호는 명령줄 인자로 받지 않고 두 번 묻는다.
+처음 만든 사무소가 tenant 1이 되어 `PLATFORM_TENANT_ID`(기본 1)와 맞고, 법령·정책 같은 **공개 자료 업로드**는 이 사무소 관리자만 할 수 있다.
+
+```bash
+docker compose exec app python -m app.manage create-office --office "하늘공인중개사사무소" --name "홍길동" --email admin@example.com
+```
+
+그 뒤 관리자가 **사무소** 화면에서 중개사 계정을 만들고, 각자 상단바의 이름을 눌러 비밀번호를 바꾼다.
+
 그다음 화면에 API 주소를 알려 준다: `cd frontend && npx wrangler pages secret put API_URL --project-name junggae-mate` → `https://api-junggae-mate.kro.kr` 입력 후 `npm run deploy`.
 
 ## 구조
@@ -213,6 +235,12 @@ e2e_app.py / test_workflow.py   브라우저 테스트
 - 받은 조문은 공용 법령 문서로 저장돼 다른 근거와 똑같이 근거 게이트·출처 각주·원문 보기를 거칩니다. 인용한 조문에 시행 예정 개정이 있으면 "시행 이후 적용 여부 다시 확인"으로 표시됩니다.
 - 질문의 전화번호·이메일은 지우고 보냅니다. 서버가 느리거나 오류면 60초간 부르지 않고 DB 문서만으로 답합니다. 끄려면 `LAW_MCP_ENABLED=0`.
 - 법제처 REST API 키(`LAW_GO_KR_OC`)는 필요 없습니다. 임베딩은 현재 로컬 해싱 구현을 사용하며, 필요하면 BGE-M3로 변경하고 문서를 다시 인덱싱합니다.
+
+### 평가: 골든 Q&A
+
+- `eval/golden_qa.json`에 21문항이 있습니다. 법령 7, 정책 7, 사무소 3, 기사 1, 권한 경계 1, 근거 없음 2문항이며, 정답은 시드 문서와 법령 원문 기준입니다.
+- 앱을 띄운 뒤 `py scripts/eval_golden.py`를 실행하면 실제 `/api/search`에 질문합니다. 정답률·근거 적중률·근거 부족 응답률·게이트 판정 일치·권한 위반·응답 시간(평균·p95)·LLM 토큰을 출력하고, 문항별 결과는 `eval/results/`에 저장합니다.
+- 일부만 돌리려면 `--only law,policy` 또는 `--ids pol-04`를 씁니다. LLM이 켜져 있으면 문항마다 아주LLM 크레딧을 씁니다.
 
 ## 범위 밖
 

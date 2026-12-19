@@ -16,6 +16,9 @@ Base `/api`. 인증이 필요한 요청은 `Authorization: Bearer <token>`. tena
 ## 인증·사무소
 
 - `POST /auth/login` `{email, password}` → `{access_token, user}`; user `{id, name, email, role: "agent"|"admin", tenant_id, tenant_name}`
+  - 틀리면 401(없는 이메일도 같은 응답·같은 시간). 같은 IP·이메일로 `LOGIN_MAX_FAILURES`(8)번 틀리면 `LOGIN_LOCK_SECONDS`(600초) 동안 429
+- `POST /auth/signup` (201) `{office_name, name, email, password(8자 이상)}` → `{access_token, user}`. 새 사무소와 그 관리자를 만든다. `SIGNUP_ENABLED=0`이면 403, 이메일 중복 409
+- `POST /auth/password` `{current_password, new_password(8자 이상)}` → `{access_token}`. 지금 비밀번호가 틀리면 400(401이 아니라 화면이 로그아웃되지 않는다), 로그인과 같은 잠금 한도. 바꾸기 전에 발급된 토큰은 모두 401, 응답의 새 토큰으로 이어서 쓴다
 - `GET /me` → user
 - `GET /agents` → `[{id, name, role}]` (같은 사무소의 사용 중인 중개사)
 - 정지된 계정은 로그인 403, 기존 토큰도 401 (요청마다 계정 상태를 본다)
@@ -145,6 +148,8 @@ report_summary: `{id, kind, title, state, version, created_at}`
 - `GET /evidence/search?q=&type=` → `{items: [evidence], gate: {status, messages}}`
 - `GET /evidence/{id}` → evidence (`c12` 형식)
 - (관리자) `POST /admin/documents` multipart `file, title, source_type, publisher, published_at, effective_date?, region?, url?, scope` → `{job}`
+  - 파일은 `pdf`·`txt`·`md`만(그 밖은 400), `UPLOAD_MAX_MB`(20MB)를 넘으면 413
+  - `scope=public`(모든 사무소에 보이는 공개 자료)은 `PLATFORM_TENANT_ID` 사무소의 관리자만, 그 밖은 403
 - (관리자) `DELETE /admin/documents/{id}`, `GET /admin/jobs`, `POST /admin/collect/trades`, `GET /audit`
 
 ## 구조화 공공데이터
@@ -164,7 +169,11 @@ report_summary: `{id, kind, title, state, version, created_at}`
 
 ## 운영
 
-- `GET /health` → `{status, db, vector, llm}`
+- `GET /health` → `{status, db, vector, llm}`. DB가 안 되거나 vector 확장이 없으면 503(로드밸런서·모니터링이 그대로 판단)
+- 혼잡: 질문 검색·보고서 초안은 동시에 `LLM_MAX_CONCURRENT`(6)개까지, 자리가 `LLM_QUEUE_WAIT_SECONDS`(20초) 안에 안 나면 503. DB 연결이 `DB_POOL_TIMEOUT_SECONDS`(10초) 안에 안 나면 503 `code: "busy"`. 다른 화면(매물·고객)은 계속 동작
+- 공공데이터 수집: 포털의 일시 오류(시간 초과·빈 응답·5xx)는 페이지마다 다시 시도하고, 그래도 안 되면 503 "공공데이터포털이 지금 응답하지 않습니다(일시 오류)…". 승인·요청 조건 오류는 503 "승인 상태와 요청 조건을 확인…"
+- `X-Request-ID`: 보낸 값이 영문·숫자·`-` 64자 이내일 때만 그대로 쓰고, 아니면 새로 만든다
+- 운영 모드(`APP_ENV=production`)는 약한 `JWT_SECRET`, 빈 `DATA_ENCRYPTION_KEY`, `SEED_ON_START=1`, 비밀번호가 `demo1234`인 시드 계정이 있으면 시작하지 않는다. 첫 관리자는 `python -m app.manage create-office`로 만든다 (README)
 
 ### 공공데이터 인증 설정
 

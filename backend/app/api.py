@@ -1,5 +1,10 @@
 """REST API (docs/API.md v0.3). tenant는 토큰의 사용자 레코드에서만 정해진다."""
 import re
+import logging
+import threading
+import time
+from collections import defaultdict
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Literal
@@ -309,6 +314,46 @@ class SubwayCollectIn(BaseModel):
 
 # ---------- 공통 ----------
 
+log = logging.getLogger("mate.api")
+_LLM_SLOTS = threading.BoundedSemaphore(max(1, settings.llm_max_concurrent))
+
+
+@contextmanager
+def _llm_slot():
+    """외부 LLM을 부르는 요청의 동시 실행 수를 제한한다. DB 연결을 잡기 전에 기다리므로,
+    질문이 몰려도 로그인·목록·헬스체크는 연결을 받는다. LLM을 쓰지 않으면(규칙 기반) 제한하지 않는다."""
+    if not llm.is_enabled():
+        yield
+        return
+    if not _LLM_SLOTS.acquire(timeout=settings.llm_queue_wait):
+        raise HTTPException(503, "지금 답변 요청이 몰려 있습니다. 잠시 후 다시 시도해 주세요.")
+    try:
+        yield
+    finally:
+        _LLM_SLOTS.release()
+
+
+_login_failures: dict[str, list[float]] = defaultdict(list)
+_login_lock = threading.Lock()
+_DUMMY_HASH = hash_password("timing-equalizer-not-a-real-password")
+
+
+def _login_guard(key: str, *, failed: bool | None = None) -> None:
+    """같은 IP·이메일의 로그인 실패가 일정 횟수를 넘으면 잠시 막는다 (단일 프로세스 메모리 기준).
+    failed=None: 확인만, True: 실패 기록, False: 성공해서 기록을 지운다."""
+    now = time.monotonic()
+    with _login_lock:
+        recent = [t for t in _login_failures.get(key, []) if now - t < settings.login_lock_seconds]
+        if failed is True:
+            recent.append(now)
+        if failed is False or not recent:
+            _login_failures.pop(key, None)
+        else:
+            _login_failures[key] = recent
+        if failed is None and len(recent) >= settings.login_max_failures:
+            raise HTTPException(429, "로그인 시도가 너무 많습니다. 잠시 후 다시 시도해 주세요.")
+
+
 def _guard(fn, *args, **kwargs):
     """업무 오류를 HTTP 오류로 바꾼다."""
     try:
@@ -403,14 +448,21 @@ def _report(conn, user: CurrentUser, report_id: int, request: Request) -> dict:
 # ---------- 인증·사무소 ----------
 
 @router.post("/auth/login")
-def login(body: LoginIn):
+def login(body: LoginIn, request: Request):
+    email = body.email.strip().lower()
+    key = f"{request.client.host if request.client else '-'}|{email}"
+    _login_guard(key)
     row = fetch_one(
         """SELECT u.id, u.tenant_id, t.name AS tenant_name, u.name, u.email, u.role, u.password_hash, u.active
            FROM users u JOIN tenants t ON t.id = u.tenant_id WHERE u.email = %s""",
-        (body.email.strip().lower(),),
+        (email,),
     )
-    if not row or not verify_password(body.password, row.pop("password_hash")):
+    # 없는 이메일도 같은 해시 계산을 거쳐, 응답 시간으로 가입 여부를 알 수 없게 한다
+    ok = verify_password(body.password, row.pop("password_hash") if row else _DUMMY_HASH) and row is not None
+    if not ok:
+        _login_guard(key, failed=True)
         raise HTTPException(401, "이메일 또는 비밀번호가 올바르지 않습니다.")
+    _login_guard(key, failed=False)
     if not row.pop("active"):
         raise HTTPException(403, "정지된 계정입니다. 사무소 관리자에게 문의하세요.")
     user = CurrentUser(**row)
@@ -440,6 +492,32 @@ def signup(body: SignupIn):
     except psycopg.errors.UniqueViolation:  # 같은 이메일이 동시에 가입한 경우
         raise HTTPException(409, "이미 가입된 이메일입니다. 로그인해 주세요.") from None
     return {"access_token": create_token(user.id), "token_type": "bearer", "user": user.public()}
+
+
+class PasswordIn(BaseModel):
+    current_password: str = Field(max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+@router.post("/auth/password")
+def change_password(body: PasswordIn, user: CurrentUser = Depends(current_user)):
+    """내 비밀번호 바꾸기. 처음 받은 비밀번호(시드·관리자가 만든 계정)를 운영 전에 바꾸는 데 쓴다.
+    틀린 현재 비밀번호는 401이 아니라 400으로 돌려 화면이 로그아웃되지 않게 하고, 로그인과 같은 잠금 한도를 둔다"""
+    key = f"pw|{user.id}"
+    _login_guard(key)
+    if body.new_password == body.current_password:
+        raise HTTPException(400, "새 비밀번호가 지금 비밀번호와 같습니다.")
+    with tx() as conn:
+        row = conn.execute("SELECT password_hash FROM users WHERE id = %s", (user.id,)).fetchone()
+        if not row or not verify_password(body.current_password, row["password_hash"]):
+            _login_guard(key, failed=True)
+            raise HTTPException(400, "지금 비밀번호가 올바르지 않습니다.")
+        conn.execute("UPDATE users SET password_hash = %s, password_changed_at = now() WHERE id = %s",
+                     (hash_password(body.new_password), user.id))
+        record(conn, tenant_id=user.tenant_id, user_id=user.id, event="auth.password_changed", entity="user", entity_id=user.id)
+    _login_guard(key, failed=False)
+    # 다른 기기·탈취된 토큰은 모두 끊기고, 지금 화면은 새 토큰으로 이어서 쓴다
+    return {"access_token": create_token(user.id), "token_type": "bearer"}
 
 
 @router.get("/me")
@@ -862,7 +940,7 @@ def edit_deal(deal_id: int, body: DealEditIn, user: CurrentUser = Depends(curren
 
 @router.post("/customers/{cid}/reports", status_code=201)
 def create_report(cid: int, body: ReportIn, request: Request, user: CurrentUser = Depends(current_user)):
-    with tx() as conn, llm.usage_scope() as calls:
+    with _llm_slot(), tx() as conn, llm.usage_scope() as calls:
         customer = _customer(conn, user, cid)
         rid = _guard(workflow.create_report, conn, user, customer, body.kind,
                      listing_ids=body.listing_ids, question=body.question, quote_id=body.quote_id, drop=body.drop)
@@ -932,7 +1010,7 @@ def shared_report(token: str):
 @router.post("/search")
 def search(body: SearchIn, user: CurrentUser = Depends(current_user)):
     """질문 하나로 매물·실거래가·법령·정책·사무소 자료·기사를 함께 찾아 답변 초안과 맞는 매물을 돌려준다."""
-    with tx() as conn, llm.usage_scope() as calls:
+    with _llm_slot(), tx() as conn, llm.usage_scope() as calls:
         result = _guard(hood.ask, conn, user, body.q, drop=body.drop, session_id=body.session_id,
                         exclude_types=body.exclude_types)
         hood.record_llm_calls(conn, user, "search", calls)
@@ -1187,19 +1265,33 @@ def health():
         status["vector"] = "ok" if row and row["n"] else "missing"
     except Exception as e:  # noqa: BLE001 - 상태 보고용
         status.update(status="degraded", db=f"error: {type(e).__name__}", vector="unknown")
-    return status
+    if status["vector"] != "ok":
+        status["status"] = "degraded"
+    # 컨테이너 HEALTHCHECK·로드밸런서는 HTTP 코드만 보므로, DB가 죽었으면 503으로 알린다
+    return status if status["status"] == "ok" else JSONResponse(status, 503)
+
+
+_UPLOAD_EXTS = {"pdf", "txt", "md"}
 
 
 @router.post("/admin/documents")
-async def upload_document(file: UploadFile = File(...), title: str = Form(...),
+# 동기 함수: PDF 파싱·임베딩이 이벤트 루프(다른 모든 요청)를 막지 않게 스레드에서 돈다
+def upload_document(file: UploadFile = File(...), title: str = Form(...),
                           source_type: Literal["law", "policy", "office", "news"] = Form(...),
                           publisher: str = Form(...), published_at: date = Form(...),
                           effective_date: date | None = Form(None), region: str | None = Form(None),
                           url: str | None = Form(None), license: str | None = Form(None),
                           scope: Literal["public", "tenant"] = Form("tenant"),
                           user: CurrentUser = Depends(require_admin)):
-    raw = await file.read()
     ext = (file.filename or "doc.txt").rsplit(".", 1)[-1].lower()
+    if ext not in _UPLOAD_EXTS:
+        raise HTTPException(400, "txt, md, pdf 파일만 올릴 수 있습니다.")
+    if scope == "public" and user.tenant_id != settings.platform_tenant_id:
+        raise HTTPException(403, "모든 사무소에 보이는 공용 문서는 운영 사무소만 올릴 수 있습니다. '우리 사무소'로 올려 주세요.")
+    limit = settings.upload_max_mb * 1024 * 1024
+    raw = file.file.read(limit + 1)
+    if len(raw) > limit:
+        raise HTTPException(413, f"파일이 너무 큽니다({settings.upload_max_mb}MB 이하).")
     tenant_id = None if scope == "public" else user.tenant_id
     with tx() as conn:
         job = conn.execute("INSERT INTO ingest_jobs (tenant_id, kind, status, detail) VALUES (%s,'document','running',%s) RETURNING id",
@@ -1292,8 +1384,12 @@ def _collect_public_dataset(dataset_id: str, params: dict[str, str], label: str,
             result = public_sources.collect_and_store(
                 conn, dataset_id, params, fetcher=lambda _dataset_id, _params: raw_rows
             )
-    except (public_sources.PublicSourceError, public_catalog.PublicDataError):
-        message = "공공데이터 수집에 실패했습니다. 승인 상태와 요청 조건을 확인해 주세요."
+    except (public_sources.PublicSourceError, public_catalog.PublicDataError) as exc:
+        if isinstance(exc, public_catalog.PublicDataUnavailable):
+            message = "공공데이터포털이 지금 응답하지 않습니다(일시 오류). 잠시 후 다시 수집해 주세요."
+        else:
+            message = "공공데이터 수집에 실패했습니다. 승인 상태와 요청 조건을 확인해 주세요."
+            log.warning("공공데이터 %s 수집 실패: %s", dataset_id, public_catalog._redact(str(exc)))
         with tx() as conn:
             conn.execute(
                 "UPDATE ingest_jobs SET status='failed', detail=%s, finished_at=now() WHERE id=%s",

@@ -7,6 +7,9 @@ from . import rag, vault
 from .db import tx
 from .security import hash_password
 
+# 시연 계정 공용 비밀번호 (README에 공개됨). 운영 모드는 이 비밀번호가 남은 계정이 있으면 시작하지 않는다 (main.py)
+DEMO_PASSWORD = "demo1234"
+
 log = logging.getLogger("mate.seed")
 
 EFFECTIVE_KEY = "first_home_support.effective_date"
@@ -232,7 +235,7 @@ def seed() -> None:
         log.info("시드 데이터 생성")
         t1 = conn.execute("INSERT INTO tenants (name) VALUES ('하늘공인중개사사무소') RETURNING id").fetchone()["id"]
         t2 = conn.execute("INSERT INTO tenants (name) VALUES ('연희공인중개사사무소') RETURNING id").fetchone()["id"]
-        pw = hash_password("demo1234")
+        pw = hash_password(DEMO_PASSWORD)
         users = {}
         for key, email, name, role in AGENTS_T1:
             users[key] = conn.execute("INSERT INTO users (tenant_id, email, name, role, password_hash) VALUES (%s,%s,%s,%s,%s) RETURNING id",

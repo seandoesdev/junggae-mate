@@ -111,3 +111,15 @@ def test_fetch_hits_stores_articles_as_public_law_and_flags_upcoming_change(enab
         again = law_mcp.fetch_hits(conn, "아파트 매매 계약 후 실거래 신고는 언제까지 해야 하나요?", as_of=AS_OF)
         assert [h["document_id"] for h in again] == [h["document_id"] for h in hits]  # 같은 조문은 한 번만 저장
         conn.execute("DELETE FROM documents WHERE id = ANY(%s)", ([h["document_id"] for h in hits],))
+
+
+def test_referenced_articles_follow_same_law_only():
+    """1위 조문이 같은 법의 다른 조문을 가리키면 따라가고, 다른 법령·시행령·이미 있는 조문은 건너뛴다"""
+    from app.law_mcp import _referenced
+
+    row = {"law_id": "001", "조문번호": "6", "가지번호": "3", "법령명": "주택임대차보호법"}
+    text = ("① 임대인은 제6조제1항 전단의 기간 이내에 요구하면 거절하지 못한다. 「민법」 제635조에 따른다. "
+            "③ 차임과 보증금은 제7조의 범위에서 증감할 수 있다. 영 제2조에 따른다. 제6조의3을 본다.")
+    have = {("001", "6", "3")}
+    refs = _referenced(row, text, have)
+    assert [(r["조문번호"], r["가지번호"]) for r in refs] == [("6", ""), ("7", "")]

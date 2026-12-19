@@ -172,3 +172,21 @@ def test_evidence_type_is_filtered_before_search(client, agent, monkeypatch):
     response = client.get("/api/evidence/search", params={"q": "계약 신고", "type": "law"}, headers=agent)
     assert response.status_code == 200
     assert seen["source_types"] == ["law"]
+
+
+def test_collect_failure_log_hides_service_key(client, admin, monkeypatch, caplog):
+    def fail(*_args, **_kwargs):
+        raise public_catalog.PublicDataError("bad request serviceKey=SHOULD_NOT_LEAK&pageNo=1")
+
+    monkeypatch.setattr(api.public_catalog, "fetch_dataset", fail)
+    client.post("/api/admin/collect/rents", headers=admin, json={"lawd_cd": "11440", "deal_ymd": "202609"})
+    assert "SHOULD_NOT_LEAK" not in caplog.text and "serviceKey=***" in caplog.text
+
+
+def test_transient_portal_outage_gets_retry_later_message(client, admin, monkeypatch):
+    def down(*_args, **_kwargs):
+        raise public_catalog.PublicDataUnavailable("공공데이터포털 일시 오류: SERVICETIMEOUT_ERROR")
+
+    monkeypatch.setattr(api.public_catalog, "fetch_dataset", down)
+    r = client.post("/api/admin/collect/rents", headers=admin, json={"lawd_cd": "11440", "deal_ymd": "202609"})
+    assert r.status_code == 503 and "잠시 후 다시" in r.json()["detail"]

@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -7,15 +8,18 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from psycopg_pool import PoolTimeout
 
 from . import db, vault
 from .api import public, router
 from .audit import request_id_var
 from .config import settings
-from .seed import seed
+from .security import verify_password
+from .seed import AGENTS_T1, DEMO_PASSWORD, seed
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s [%(request_id)s] %(name)s: %(message)s")
 log = logging.getLogger("mate")
+_RID_OK = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 class _RequestIdFilter(logging.Filter):
@@ -28,12 +32,38 @@ for handler in logging.getLogger().handlers:
     handler.addFilter(_RequestIdFilter())
 
 
+_WEAK_SECRETS = {"dev-only-change-me", "change-me-to-a-long-random-string", ""}
+
+
+def _production_problems() -> list[str]:
+    """운영(APP_ENV=production)에서 쓰면 안 되는 설정. 시연용 공개 비밀번호 계정이 남아 있는지도 본다."""
+    problems = []
+    if settings.jwt_secret in _WEAK_SECRETS or len(settings.jwt_secret) < 32:
+        problems.append("JWT_SECRET이 기본값이거나 32자보다 짧습니다")
+    if not settings.data_encryption_key:
+        problems.append("DATA_ENCRYPTION_KEY가 비어 있습니다")
+    if settings.seed_on_start:
+        problems.append("SEED_ON_START=1 (시연 계정·샘플 데이터를 만듭니다)")
+    emails = [a[1] for a in AGENTS_T1] + ["agent@other.test"]
+    with db.pool.connection() as conn:
+        rows = conn.execute("SELECT email, password_hash FROM users WHERE email = ANY(%s) AND active", (emails,)).fetchall()
+    weak = [r["email"] for r in rows if verify_password(DEMO_PASSWORD, r["password_hash"])]
+    if weak:
+        problems.append(f"시연 비밀번호가 그대로인 계정이 있습니다: {', '.join(weak)} (관리자 화면에서 정지하거나, SEED_ON_START=0으로 새 DB에서 시작하세요)")
+    return problems
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.open_pool()
     db.init_schema()
-    if settings.seed_on_start:
+    if settings.seed_on_start and settings.app_env != "production":
         seed()
+    problems = _production_problems()
+    if problems and settings.app_env == "production":
+        raise RuntimeError("운영 모드(APP_ENV=production)로 시작할 수 없습니다: " + "; ".join(problems))
+    for p in problems:
+        log.warning("운영 전 확인: %s", p)
     with db.tx() as conn:
         vault.migrate_plain_phones(conn)
     if vault.uses_derived_key():
@@ -48,11 +78,18 @@ app = FastAPI(title="중개메이트 API", version="0.1.0", lifespan=lifespan)
 
 @app.middleware("http")
 async def request_id(request: Request, call_next):
-    rid = request.headers.get("X-Request-ID") or uuid.uuid4().hex[:12]
+    # 클라이언트가 보낸 요청 ID는 로그·감사 기록에 그대로 실리므로 짧은 영숫자만 받는다 (줄바꿈으로 로그 위조 방지)
+    rid = request.headers.get("X-Request-ID") or ""
+    if not _RID_OK.fullmatch(rid):
+        rid = uuid.uuid4().hex[:12]
     token = request_id_var.set(rid)
     start = time.perf_counter()
     try:
         response = await call_next(request)
+    except PoolTimeout:
+        log.error("DB 연결을 받지 못했습니다 %s %s", request.method, request.url.path)
+        response = JSONResponse({"detail": "지금 요청이 몰려 있습니다. 잠시 후 다시 시도해 주세요.", "code": "busy",
+                                 "request_id": rid}, 503)
     except Exception:
         log.exception("처리되지 않은 오류 %s %s", request.method, request.url.path)
         response = JSONResponse({"detail": "서버 오류가 발생했습니다.", "code": "internal_error", "request_id": rid}, 500)

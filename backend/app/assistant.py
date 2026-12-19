@@ -493,6 +493,108 @@ def _office_summary(conn, tenant_id: int) -> str:
     return ", ".join(f"{r['district']} {r['n']}건" for r in rows) or "아직 없음"
 
 
+def _conflict_values(gate: dict, hit: dict) -> list[str]:
+    """근거 게이트가 이 자료에서 공식 자료와 다르다고 본 값(예: 시행일 2027-02-15)과 본문에 쓰일 법한 표기."""
+    out = []
+    for f in gate["findings"]:
+        if f["kind"] == "conflict" and f"c{hit['id']}" in f["citations"][1:]:
+            v = str(f["other_value"])
+            out.append(v)
+            if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", v):
+                out.append(f"{int(m[2])}월 {int(m[3])}일")
+    return out
+
+
+def _best_sentence(text: str, q: str, *, avoid: list[str] = ()) -> str | None:
+    """자료에서 질문과 글자 두 개씩 가장 많이 겹치는 문장. 어긋난 값이 든 문장·제목·괄호 주석은 고르지 않는다."""
+    grams = lambda s: {s[i:i + 2] for i in range(len(s) - 1)}  # noqa: E731
+    qg = grams(re.sub(r"\s+", "", q))
+    best, best_score = None, 1
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for s in re.split(r"(?<=[.다요])\s+", line.strip()):
+            if not s or s.startswith("(") or any(a in s for a in avoid):
+                continue
+            score = len(qg & grams(re.sub(r"\s+", "", s)))
+            if score > best_score:
+                best, best_score = s, score
+    return best
+
+
+_ART_RE = re.compile(r"제(\d+)조(?:의(\d+))?")
+
+
+def _article_key(title: str) -> tuple[str, str] | None:
+    """'주택임대차보호법 제7조(차임 등의 증감청구권)' → ('주택임대차보호법', '7'), 제6조의3 → ('…', '6의3')"""
+    m = re.match(r"(.+?) 제(\d+)조(?:의(\d+))?\(", title or "")
+    return (m.group(1), m.group(2) + (f"의{m.group(3)}" if m.group(3) else "")) if m else None
+
+
+_ASKS_LIMIT = re.compile(r"한도|상한|최대|최고|얼마|몇 ?%|몇 ?퍼센트")
+_STATES_LIMIT = re.compile(r"초과하지 못|넘지 못|분의 ?\d|\d ?퍼센트|\d ?%")
+
+
+def _answer_sentence(text: str, q: str) -> str | None:
+    """조문에서 질문에 답하는 문장. 한도·금액을 물으면 상한을 정한 문장('20분의 1의 금액을 초과하지 못한다')을 먼저 고른다"""
+    grams = lambda s: {s[i:i + 2] for i in range(len(s) - 1)}  # noqa: E731
+    qg = grams(re.sub(r"\s+", "", q))
+    limit_q = bool(_ASKS_LIMIT.search(q))
+    best, best_score = None, 1
+    for s in re.split(r"(?<=[.다요])\s+|\s(?=[②-⑳])", re.sub(r"\s+", " ", text)):
+        s = s.strip()
+        if not s or s.startswith("("):
+            continue
+        score = len(qg & grams(re.sub(r"\s+", "", s))) + (8 if limit_q and _STATES_LIMIT.search(s) else 0)
+        if score > best_score:
+            best, best_score = s, score
+    return best
+
+
+def _add_referenced_articles(body, hits: list[dict], q: str, ev_of) -> None:
+    """답변이 인용한 조문이 같은 법의 다른 조문('제7조의 범위에서')에 기대고 그 조문을 근거로 찾아 두었는데
+    답변이 그 조문을 쓰지 않았으면, 질문과 가장 맞닿은 문장을 그대로 덧붙인다.
+    한도·기한 같은 핵심 수치가 가리키는 조문에만 있을 때 LLM이 '제7조에 따라'로 넘겨 버리는 것을 막는다."""
+    used = body.result()["sources"]
+    used_ids = {e["id"] for e in used}
+    targets: set[tuple[str, str]] = set()
+    for e in used:
+        if e.get("type") != "law" or not (k := _article_key(e.get("title", ""))):
+            continue
+        for n, sub in _ART_RE.findall(e.get("snippet", "")):
+            ref = (k[0], n + (f"의{sub}" if sub else ""))
+            if ref != k:
+                targets.add(ref)
+    added = 0
+    for h in hits:
+        if added >= 1 or h.get("source_type") != "law":
+            continue
+        ev = ev_of(h)
+        if ev["id"] in used_ids or _article_key(ev.get("title", "")) not in targets:
+            continue
+        if sentence := _answer_sentence(h["text"], q):
+            body.say(f"{ev['title'].split('(')[0]}: {sentence.rstrip()}", [body.add(ev)])
+            added += 1
+
+
+_OFFICE_RE = re.compile(r"([가-힣A-Za-z0-9]{2,15})(?:공인중개사사무소|공인중개사무소|공인중개사)(?!법|협회|시험|자격)")
+# 미래 수치를 맞혀 달라는 질문 ('기준금리는 얼마가 될까요', '집값 오를까요'). '한강 전망' 같은 말과 겹치지 않게 좁게 잡는다
+_FORECAST_RE = re.compile(r"오를까|내릴까|떨어질까|오를지|내릴지|얼마가 될까|얼마나 (?:오를|내릴|떨어질)|예측해|예측하면|예측치|전망치")
+_GENERIC_OFFICE = {"한국", "대한", "서울시", "개업", "소속", "일반", "법인", "외국인", "중개", "부동산", "우리", "저희", "담당", "전문"}
+
+
+def _other_office(q: str, tenant_name: str) -> str | None:
+    """질문이 우리 사무소가 아닌 다른 중개사무소를 이름으로 가리키면 그 이름. 그 사무소의 내부 자료는 볼 수 없다
+    ('공인중개사법', '개업공인중개사' 같은 일반 용어는 사무소 이름으로 보지 않는다)"""
+    own = tenant_name or ""
+    for m in _OFFICE_RE.finditer(q):
+        name = m.group(1)
+        if name in _GENERIC_OFFICE or name.endswith(("개업", "소속")) or name in own:
+            continue
+        return m.group(0)
+    return None
+
+
 def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: str | None = None,
            dropped: list[str] | None = None, settings: dict | None = None) -> dict:
     cfg = {**DEFAULT_SETTINGS, **(settings or {})}
@@ -500,6 +602,24 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     q = (query or "").strip()
     if not q:
         raise drafting.DomainError("질문을 적어 주세요.")
+    other = None if quote_id else _other_office(q, getattr(user, "tenant_name", ""))
+    forecast = not quote_id and bool(_FORECAST_RE.search(q))
+    # 다른 사무소의 내부 자료, 앞으로의 금리·가격 같은 미래 수치는 근거 자료로 답할 수 없다:
+    # 단어만 겹친 우리 자료·법령으로 답을 지어내지 않는다
+    if other or forecast:
+        body = Body()
+        if other:
+            body.say(f"{other}의 내부 자료는 우리 사무소에서 볼 수 없어 답을 찾지 못했습니다. "
+                     "중개메이트는 우리 사무소 자료와 공개된 법령·정책·기사만 근거로 씁니다.", [])
+            why = "다른 사무소의 내부 자료는 근거로 쓸 수 없습니다."
+        else:
+            body.say("앞으로의 금리·가격 같은 미래 수치는 근거 자료로 확인할 수 없어 답을 찾지 못했습니다. "
+                     "지금 공시된 금리나 실거래가, 시행이 확정된 정책을 물어보시면 자료로 안내해 드립니다.", [])
+            why = "미래 수치는 예측하지 않습니다."
+        return {**body.result(), "listings": [],
+                "gate": {"status": "insufficient", "messages": [why]},
+                "generator": "template", "title": "문의 답변", "query": q, "understood": [], "relaxed": False,
+                "related": [], "listing_intent": False, "routes": [], "stale_count": 0, "place": None}
     names = conn.execute("SELECT DISTINCT station, complex_name FROM listings WHERE tenant_id = %s AND status = 'active'",
                          (user.tenant_id,)).fetchall()
     f = parse_query(q, [r["station"] for r in names if r["station"]], [r["complex_name"] for r in names if r["complex_name"]])
@@ -621,11 +741,14 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
         if district and (ref := district_trades(conn, district, as_of)):
             body.say(f"{district} 최근 12개월 신고 실거래는 {ref['count']}건, 중위 {eok(ref['median_price'])}입니다.",
                      [body.add(district_trade_ev(district, ref))])
-        news = [h for h in hits if h["source_type"] == "news" and ev_of(h)["state"] != "conflict"]
+        # 공식 자료와 사실(시행일 등)이 어긋난 기사라도 시장 분위기 근거로는 쓴다. 다만 어긋난 사실 대신 질문과 맞닿은 문장을 인용하고,
+        # 불일치 경고는 근거 게이트가 그대로 붙인다
+        news = [h for h in hits if h["source_type"] == "news"]
         if news:
             n = news[0]
+            quote = _best_sentence(n["text"], q, avoid=_conflict_values(gate, n)) or drafting._lead(n["text"], 90)
             body.say(f"{n['publisher'].split(' (')[0]}({str(n['published_at'])[5:].replace('-', '/')}) 기사는 "
-                     f"'{drafting._lead(n['text'], 90).rstrip('.')}'라고 전했습니다. 시장 분위기를 보여 주는 보조 자료입니다.",
+                     f"'{quote.rstrip('.')}'라고 전했습니다. 시장 분위기를 보여 주는 보조 자료입니다.",
                      [body.add(ev_of(n))])
 
     generator = "template"
@@ -643,6 +766,8 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
             generator = llm.provider_name()
         except llm.LLMUnavailable as e:
             log.warning("질문 검색 LLM 실패, 규칙 기반 답변으로 대체: %s", e)
+    if policy_q:
+        _add_referenced_articles(body, hits, q, ev_of)
     if not policy_q and not quoted:  # 정책을 묻지 않았으면 답변에 쓴 자료에 걸린 경고만 붙인다
         gate["findings"] = [x for x in gate["findings"] if any(c in body.evidence for c in x["citations"])]
     drafting.apply_gate(body, gate)
