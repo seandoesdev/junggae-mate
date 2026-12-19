@@ -1082,12 +1082,14 @@ def list_documents(type: Literal["law", "policy", "office", "news"] | None = Non
     with pool.connection() as conn:
         rows = conn.execute(
             """SELECT d.id, d.source_type AS type, d.title, d.publisher AS org, d.published_at AS date, d.effective_date,
-                      d.region, d.created_by, u.name AS author,
+                      d.region, d.created_by, u.name AS author, d.created_at AS indexed_at,
+                      (d.tenant_id IS NULL AND d.source_type IN ('law','news','policy')
+                       AND d.title NOT LIKE '[샘플]%%') AS public_source,
                       (SELECT count(*) FROM chunks c WHERE c.document_id = d.id)::int AS chunks,
                       (SELECT min(c.id) FROM chunks c WHERE c.document_id = d.id) AS first_chunk
                FROM documents d LEFT JOIN users u ON u.id = d.created_by
                WHERE (d.tenant_id IS NULL OR d.tenant_id = %s) AND (%s::text IS NULL OR d.source_type = %s)
-               ORDER BY array_position(ARRAY['law','policy','office','news'], d.source_type), d.published_at DESC""",
+               ORDER BY d.created_at DESC, d.id DESC""",
             (user.tenant_id, type, type)).fetchall()
     return [{**r, "type_label": rag.TYPE_LABEL[r["type"]], "date": str(r["date"]),
              "effective_date": str(r["effective_date"]) if r["effective_date"] else None,
@@ -1131,11 +1133,11 @@ def remove_document(doc_id: int, user: CurrentUser = Depends(current_user)):
 
 @router.get("/evidence/search")
 def evidence_search(q: str, type: Literal["law", "policy", "office", "news"] | None = None,
-                    user: CurrentUser = Depends(current_user)):
+                    user: CurrentUser = Depends(current_user), public_only: bool = False):
     if not q.strip():
         return {"items": [], "gate": {"status": "insufficient", "messages": []}}
     with pool.connection() as conn:
-        hits = rag.search(conn, user.tenant_id, q.strip(), k=12, source_types=[type] if type else None)
+        hits = rag.search(conn, user.tenant_id, q.strip(), k=12, source_types=[type] if type else None, public_only=public_only)
     gate = rag.evidence_gate(hits, as_of=date.today(), policy_question=rag.is_policy_question(q))
     return {"items": list(gate["evidence"].values()), "gate": {"status": gate["status"], "messages": gate["messages"]}}
 
