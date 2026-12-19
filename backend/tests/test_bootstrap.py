@@ -131,6 +131,7 @@ def test_seed_demo_fills_existing_office_without_touching_public_data(database):
     """운영의 기존 사무소에 시연 샘플을 넣는다. 공용 문서·공공데이터는 그대로이고, 다시 실행해도 중복되지 않는다"""
     from app import db
     from app.manage import create_office
+    from app import places, seed_seoul
     from app.seed import LISTINGS_T1, RENTALS_T1, seed_demo
 
     create_office("시연준비사무소", "관리자", "demo-admin@office.test", "strong-pass-123")
@@ -138,13 +139,34 @@ def test_seed_demo_fills_existing_office_without_touching_public_data(database):
         public_before = conn.execute("SELECT count(*) AS n FROM documents WHERE tenant_id IS NULL").fetchone()["n"]
         trades_before = conn.execute("SELECT count(*) AS n FROM apt_trades").fetchone()["n"]
     r = seed_demo("Demo-Admin@office.test")
-    assert r["created"] and r["listings"] == len(LISTINGS_T1) + len(RENTALS_T1)
+    seoul = len(seed_seoul.build(r["tenant_id"]))
+    assert seoul >= 100 and r["seoul_listings"] == seoul
+    assert r["created"] and r["listings"] == len(LISTINGS_T1) + len(RENTALS_T1) + seoul
     assert r["customers"] >= 7 and r["deals"] >= 13 and r["documents"] >= 1
     with db.pool.connection() as conn:
         assert conn.execute("SELECT count(*) AS n FROM documents WHERE tenant_id IS NULL").fetchone()["n"] == public_before
         assert conn.execute("SELECT count(*) AS n FROM apt_trades").fetchone()["n"] == trades_before
         owners = conn.execute("SELECT DISTINCT agent_id FROM listings WHERE tenant_id = %s", (r["tenant_id"],)).fetchall()
         assert len(owners) == 1  # 샘플 담당자는 그 관리자 한 명
+        rows = conn.execute("SELECT district, lat, lng, price, jeonse_deposit, monthly_rent, property_type FROM listings "
+                            "WHERE tenant_id = %s AND label LIKE 'S%%'", (r["tenant_id"],)).fetchall()
+        assert {x["district"] for x in rows} == set(places.GU_CENTER)  # 서울 25개 구 모두
+        assert all(places.distance_m(x["lat"], x["lng"], *places.GU_CENTER[x["district"]]) < 8000 for x in rows)
+        assert any(x["jeonse_deposit"] for x in rows) and any(x["monthly_rent"] for x in rows)
+        assert {"apartment", "officetel", "villa"} <= {x["property_type"] for x in rows}
     assert seed_demo("demo-admin@office.test")["created"] is False
     with pytest.raises(ValueError):
         seed_demo("nobody@office.test")
+
+
+def test_seoul_demo_listings_sit_near_their_station():
+    """서울 전역 샘플은 기준 역에서 700m 안에 있고 도보 분은 거리와 맞는다. 같은 사무소면 같은 결과다"""
+    from app import places, seed_seoul
+    rows = seed_seoul.build(7)
+    assert rows == seed_seoul.build(7) and len({r["label"] for r in rows}) == len(rows)
+    stations = {name: (lat, lng) for st in seed_seoul.STATIONS.values() for name, lat, lng in st}
+    for r in rows:
+        d = places.distance_m(r["lat"], r["lng"], *stations[r["station"]])
+        assert 140 <= d <= 710, (r["label"], d)
+        assert r["station_walk_min"] >= 2 and abs(r["station_walk_min"] - d * 1.3 / 80) <= 1.5, (r["label"], d)
+        assert sum(x is not None for x in (r["price"], r["jeonse_deposit"], r["monthly_rent"])) == 1

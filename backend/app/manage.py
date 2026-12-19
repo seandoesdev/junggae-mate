@@ -85,8 +85,8 @@ def _seed_demo(email: str) -> int:
     if not r["created"]:
         print(f"{r['office']} (tenant {r['tenant_id']})에는 이미 시연 샘플이 있어 넣지 않았습니다.")
     else:
-        print(f"{r['office']} (tenant {r['tenant_id']})에 시연 샘플을 넣었습니다: 매물 {r['listings']}, 고객 {r['customers']}, "
-              f"거래 {r['deals']}, 사무소 자료 {r['documents']}")
+        print(f"{r['office']} (tenant {r['tenant_id']})에 시연 샘플을 넣었습니다: 매물 {r['listings']}"
+              f"(서울 전역 {r['seoul_listings']}건 추가), 고객 {r['customers']}, 거래 {r['deals']}, 사무소 자료 {r['documents']}")
     return 0
 
 
