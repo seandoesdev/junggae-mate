@@ -31,6 +31,14 @@ PUBLISHER = "법제처 국가법령정보센터"
 LICENSE = "법제처 국가법령정보 (공공저작물)"
 TOP_WINDOW = 5            # 상황 검색 결과 중 살펴볼 상위 건수
 MAX_ARTICLES = 3          # 질문 하나에 붙일 조문 수
+# 중개 실무에서 근거로 쓰는 법령만 받는다. 의미검색이 단어만 겹친 다른 분야 법(가축전염병 예방법 등)을
+# 1위로 돌려주면 그 조문이 공용 문서로 저장돼 자료실과 답변에 섞이기 때문
+DOMAIN_LAW_RE = re.compile(
+    "부동산|주택|임대|중개|민법|건축|토지|도시|주거|정비|택지|등기|공시|집합건물|지방세|소득세|종합부동산세|전세")
+
+
+def is_domain_law(name: str | None) -> bool:
+    return bool(name) and bool(DOMAIN_LAW_RE.search(name))
 _CACHE_TTL = 6 * 3600     # 같은 질문의 상황 검색 결과 보관 시간 (초)
 _COOLDOWN = 60            # 실패 후 다시 부르기까지 기다리는 시간 (초)
 
@@ -129,6 +137,8 @@ def situation(query: str) -> list[dict]:
         excerpt = r.get("발췌") or ""
         ident = (r.get("law_id"), r.get("조문번호"), r.get("가지번호") or "")
         if not r.get("law_id") or not r.get("조문번호") or ident in seen or "삭제" in excerpt[:40]:
+            continue
+        if not is_domain_law(r.get("법령명")):
             continue
         if picked and r["law_id"] != picked[0]["law_id"]:
             continue
@@ -230,9 +240,9 @@ def fetch_hits(conn, query: str, *, as_of: date) -> list[dict]:
     hits: list[dict] = []
     for rank, (row, art) in enumerate(zip(rows, arts)):
         text = article_text(art)
-        if not text or "삭제" in text[:60] or art.get("법령명_주의"):
-            continue
         name = art.get("법령명") or row.get("법령명", "")
+        if not text or "삭제" in text[:60] or art.get("법령명_주의") or not is_domain_law(name):
+            continue
         label = art.get("조문") or row.get("조문", "")
         eff = _ymd(art.get("시행일자")) or _ymd(row.get("시행일자"))
         hit = _store(conn, title=f"{name} {label}({art.get('제목') or row.get('조문제목', '')})", text=text,
