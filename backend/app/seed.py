@@ -393,7 +393,8 @@ def seed_demo(admin_email: str) -> dict:
         agent_ids = [r["id"] for r in conn.execute(
             "SELECT id FROM users WHERE tenant_id = %s AND active ORDER BY id", (t,)).fetchall()]
         seoul = seed_seoul.insert(conn, t, agent_ids)
-        if has_base and not seoul:
+        seoul_deals = seed_seoul.insert_deals(conn, t)  # 서울 매물에 묶인 샘플 고객·거래 (이미 서울 매물만 있던 사무소에도)
+        if has_base and not seoul and not seoul_deals:
             return {"tenant_id": t, "office": office, "created": False}
         for d in docs:
             rag.ingest_document(
@@ -406,5 +407,5 @@ def seed_demo(admin_email: str) -> dict:
                   for k in ("listings", "customers", "deals")}
         conn.execute("INSERT INTO ingest_jobs (tenant_id, kind, status, detail, finished_at) VALUES (%s,'seed-demo','done',%s, now())",
                      (t, f"시연 샘플: 매물 {counts['listings']}(서울 전역 {seoul} 추가), 고객 {counts['customers']}, "
-                         f"거래 {counts['deals']}, 사무소 자료 {len(docs)}"))
-    return {"tenant_id": t, "office": office, "created": True, **counts, "documents": len(docs), "seoul_listings": seoul}
+                         f"거래 {counts['deals']}(서울 전역 {seoul_deals} 추가), 사무소 자료 {len(docs)}"))
+    return {"tenant_id": t, "office": office, "created": True, **counts, "documents": len(docs), "seoul_listings": seoul, "seoul_deals": seoul_deals}
