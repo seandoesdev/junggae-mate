@@ -86,21 +86,23 @@ _SEARCH_SQL = """
 SELECT c.id, c.document_id, c.location, c.text, d.title, d.publisher, d.source_type, d.published_at,
        d.effective_date, d.region, d.url, d.facts,
        1 - (c.embedding <=> %(qv)s::vector) AS vscore,
-       word_similarity(%(qt)s, c.text) AS kscore
+       GREATEST(word_similarity(%(qt)s, c.text), CASE WHEN c.ord = 0 THEN word_similarity(%(qt)s, d.title) ELSE 0 END) AS kscore
 FROM chunks c JOIN documents d ON d.id = c.document_id
 WHERE (c.tenant_id IS NULL OR c.tenant_id = %(tenant)s)          -- 검색 전에 tenant ACL 적용
   AND (d.tenant_id IS NULL OR d.tenant_id = %(tenant)s)          -- 부모 문서 경계도 독립 검증
   AND (d.region IS NULL OR d.region = '전국' OR %(region)s::text IS NULL OR %(region)s::text LIKE d.region || '%%')
+  AND (NOT %(public_only)s OR (d.tenant_id IS NULL AND c.tenant_id IS NULL
+       AND d.source_type IN ('law','policy','news') AND d.title NOT LIKE '[샘플]%%'))
   AND d.published_at <= %(as_of)s
   AND d.embed_model = %(embed_model)s
   AND (%(source_types)s::text[] IS NULL OR d.source_type = ANY(%(source_types)s::text[]))
-ORDER BY 0.6 * (1 - (c.embedding <=> %(qv)s::vector)) + 0.4 * word_similarity(%(qt)s, c.text) DESC
+ORDER BY 0.6 * (1 - (c.embedding <=> %(qv)s::vector)) + 0.4 * GREATEST(word_similarity(%(qt)s, c.text), CASE WHEN c.ord = 0 THEN word_similarity(%(qt)s, d.title) ELSE 0 END) DESC
 LIMIT 30
 """
 
 
 def search(conn, tenant_id: int, query: str, *, region: str | None = None, as_of: date | None = None,
-           source_types: Iterable[str] | None = None, k: int = 6) -> list[dict]:
+           source_types: Iterable[str] | None = None, k: int = 6, public_only: bool = False) -> list[dict]:
     allowed_types = None if source_types is None else list(dict.fromkeys(source_types))
     invalid = set(allowed_types or ()) - set(AUTHORITY)
     if invalid:
@@ -110,7 +112,7 @@ def search(conn, tenant_id: int, query: str, *, region: str | None = None, as_of
     rows = conn.execute(_SEARCH_SQL, {
         "qv": vec_literal(embed(query)), "qt": query, "tenant": tenant_id,
         "region": region, "as_of": as_of or date.today(), "embed_model": EMBED_MODEL,
-        "source_types": allowed_types,
+        "source_types": allowed_types, "public_only": public_only,
     }).fetchall()
     hits = []
     for r in rows:
@@ -228,3 +230,21 @@ def evidence_gate(hits: list[dict], *, as_of: date, policy_question: bool) -> di
         findings.append({"kind": "not_effective", "title": title, "effective_date": str(eff), "citations": cites})
 
     return {"status": status, "messages": messages, "evidence": evidence, "findings": findings}
+
+
+def recent_public(conn, kinds: list[str], as_of: date) -> list[dict]:
+    """명시적인 최신 목록 요청에만 사용한다. 유형별 문서 3건의 첫 청크."""
+    if not kinds:
+        return []
+    return conn.execute("""
+        SELECT * FROM (
+            SELECT c.id, c.document_id, c.location, c.text, d.title, d.publisher,
+                   d.source_type, d.published_at, d.effective_date, d.region, d.url, d.facts,
+                   NULL::float AS score,
+                   row_number() OVER (PARTITION BY d.source_type ORDER BY d.published_at DESC, d.id DESC) AS position
+            FROM documents d JOIN chunks c ON d.id=c.document_id
+            WHERE d.tenant_id IS NULL AND c.tenant_id IS NULL AND c.ord=0
+              AND d.source_type IN ('law','news','policy') AND d.source_type=ANY(%s::text[])
+              AND d.title NOT LIKE '[샘플]%%' AND d.published_at<=%s AND d.embed_model=%s
+        ) AS ranked WHERE position<=3 ORDER BY position, published_at DESC, document_id DESC
+    """, (kinds, as_of, EMBED_MODEL)).fetchall()
