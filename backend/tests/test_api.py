@@ -1049,3 +1049,23 @@ def test_refusal_rules_do_not_block_ordinary_questions():
     assert not _FORECAST_RE.search("중개보수 예측 가능한 방법")
     assert _FORECAST_RE.search("다음 달 한국은행 기준금리는 얼마가 될까요?")
     assert _FORECAST_RE.search("내년 집값 예측해 줘")
+
+
+def test_own_office_internal_question_without_office_docs_is_not_answered_from_law(client, kim):
+    """'우리 사무소 내부 기준'을 사무소 자료 없는 사무소에서 물으면, 단어가 겹친 법령(중개보수 → 공인중개사법)으로
+    바꿔 답하지 않고 사무소 자료에서 찾지 못했다고 답한다 (운영 골든셋 none-03)"""
+    from app.manage import create_office
+    create_office("자료없는사무소", "관리자", "empty@office.test", "strong-pass-123")
+    login = client.post("/api/auth/login", json={"email": "empty@office.test", "password": "strong-pass-123"})
+    h = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    res = client.post("/api/search", headers=h, json={"q": "우리 사무소 내부 중개보수 할인 기준 알려줘"}).json()
+    assert res["gate"]["status"] == "insufficient"
+    assert "찾지 못했습니다" in res["opinion"] and not res["sources"]
+    assert "law_mcp" not in res["routes"]
+    # 사무소 자료가 있는 사무소는 그 자료로 답한다
+    own = client.post("/api/search", headers=kim, json={"q": "우리 사무소 매수 상담 전에 확인해야 하는 서류는?"}).json()
+    assert any("하늘공인중개사" in s.get("title", "") for s in own["sources"])
+    # 일반 법령 질문은 그대로 법령·정책 경로로 간다
+    from app.assistant import _OWN_OFFICE_RE
+    assert not _OWN_OFFICE_RE.search("중개보수 법정 상한은 얼마인가요?")
+    assert _OWN_OFFICE_RE.search("저희 사무실 학군 안내 원칙")
