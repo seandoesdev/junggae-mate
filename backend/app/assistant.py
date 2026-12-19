@@ -597,6 +597,41 @@ def _other_office(q: str, tenant_name: str) -> str | None:
     return None
 
 
+def _recent_types(q: str) -> list[str]:
+    # 지역·개별 법률·구체적인 조건이 있으면 기존 관련도 검색을 사용한다.
+    words = re.sub(r"[\s,.?!·/]+", "", q)
+    if not re.search(r"최신|최근|새로|수집", words):
+        return []
+    if not re.fullmatch(r"(?:최신|최근|새로|수집된|수집한|수집|자동|공용|자료실|자료|부동산|주택|관련|"
+                        r"뉴스|기사|정책|법령|법률|브리핑|목록|요약|정리|알려|보여|해|줘|주세요|"
+                        r"와|과|및|이랑|랑|을|를|좀|한|된)+", words):
+        return []
+    kinds = [kind for kind, labels in (("news", ("뉴스", "기사")), ("policy", ("정책", "브리핑")),
+                                      ("law", ("법령", "법률"))) if any(label in words for label in labels)]
+    return kinds or (["news", "policy", "law"] if "자료" in words else [])
+
+
+def _recent_answer(conn, q, cfg, kinds, as_of):
+    allowed = [k for k in kinds if k in cfg["source_types"]]
+    hits = rag.recent_public(conn, allowed, as_of)
+    gate = rag.evidence_gate(hits, as_of=as_of, policy_question=False)
+    body = Body()
+    for h in hits:
+        ev = gate["evidence"][f"c{h['id']}"]
+        body.say(f"{h['published_at']} · {ev['type_label']} · {h['title']} — "
+                 + drafting._lead(h["text"], 100), [body.add(ev)])
+    for kind in kinds:
+        if kind not in allowed:
+            body.say(f"{rag.TYPE_LABEL[kind]} 자료는 현재 답변 설정에서 제외되어 있습니다.", [])
+        elif not any(h["source_type"] == kind for h in hits):
+            body.say(f"자료실에 검색 가능한 공용 {rag.TYPE_LABEL[kind]} 자료가 없습니다.", [])
+    drafting.apply_gate(body, gate)
+    return {**body.result(), "listings": [], "routes": ["document"], "related": list(gate["evidence"].values()),
+            "gate": {"status": gate["status"], "messages": gate["messages"]},
+            "generator": "template", "title": "최근 공용 자료", "query": q, "understood": [],
+            "relaxed": False, "listing_intent": False, "stale_count": 0, "place": None}
+
+
 def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: str | None = None,
            dropped: list[str] | None = None, settings: dict | None = None) -> dict:
     cfg = {**DEFAULT_SETTINGS, **(settings or {})}
@@ -622,6 +657,8 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
                 "gate": {"status": "insufficient", "messages": [why]},
                 "generator": "template", "title": "문의 답변", "query": q, "understood": [], "relaxed": False,
                 "related": [], "listing_intent": False, "routes": [], "stale_count": 0, "place": None}
+    if not quote_id and (kinds := _recent_types(q)):
+        return _recent_answer(conn, q, cfg, kinds, as_of)
     names = conn.execute("SELECT DISTINCT station, complex_name FROM listings WHERE tenant_id = %s AND status = 'active'",
                          (user.tenant_id,)).fetchall()
     f = parse_query(q, [r["station"] for r in names if r["station"]], [r["complex_name"] for r in names if r["complex_name"]])
@@ -650,6 +687,10 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     doc_q = policy_q or market_q or bool(quote_id) or not listing_intent
     hits = (rag.search(conn, user.tenant_id, q, region=region, as_of=as_of, k=8,
                        source_types=cfg["source_types"]) if doc_q else [])
+    # 법령 조각이 상위 결과를 모두 차지해도 요청한 유형의 자료를 함께 찾는다.
+    requested = "news" if ("기사" in q or "뉴스" in q) else "policy" if "정책" in q else None
+    if requested in cfg["source_types"] and not any(h["source_type"] == requested for h in hits):
+        hits += rag.search(conn, user.tenant_id, q, region=region, as_of=as_of, k=2, source_types=[requested])
     if f["first_home"] and not any("주택가격" in h["text"] for h in hits):
         hits += rag.search(conn, user.tenant_id, "생애최초 주택가격 9억 원 이하 주택 구입 대출 지원",
                            region=region, as_of=as_of, k=6, source_types=cfg["source_types"])
@@ -747,7 +788,7 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     if policy_q or quoted or not listing_intent:
         official = sorted([h for h in hits if h["source_type"] != "news" and ev_of(h)["state"] != "conflict"
                            and h is not quoted and not (listing_intent and h["source_type"] == "office")],
-                          key=lambda h: (rag.AUTHORITY[h["source_type"]], -h["score"]))
+                          key=lambda h: (h["source_type"] != requested, rag.AUTHORITY[h["source_type"]], -h["score"]))
         for h in official[:2]:
             body.say(drafting._lead(h["text"]), [body.add(ev_of(h))])
 
