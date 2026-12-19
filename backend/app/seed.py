@@ -3,7 +3,7 @@ import logging
 from datetime import date
 
 from . import public_sources as ps
-from . import rag, vault
+from . import rag, seed_seoul, vault
 from .db import tx
 from .security import hash_password
 
@@ -381,13 +381,20 @@ def seed_demo(admin_email: str) -> dict:
             raise ValueError(f"활성 계정이 없습니다: {admin_email}")
         t = admin["tenant_id"]
         office = conn.execute("SELECT name FROM tenants WHERE id = %s", (t,)).fetchone()["name"]
-        if conn.execute("SELECT 1 FROM listings WHERE tenant_id = %s AND source = '중개사 직접 등록 (샘플)' LIMIT 1", (t,)).fetchone():
+        has_base = conn.execute("SELECT 1 FROM listings WHERE tenant_id = %s AND source = '중개사 직접 등록 (샘플)' "
+                                "AND label NOT LIKE %s LIMIT 1", (t, seed_seoul.LABEL_PREFIX + "%")).fetchone()
+        docs = [] if has_base else [d for d in DOCS if d["tenant"] == 1]
+        if not has_base:
+            users = {key: admin["id"] for key, *_ in AGENTS_T1}
+            ids: dict = {}
+            _insert_listings(conn, t, LISTINGS_T1, users, ids, "마포구")
+            _seed_office(conn, t, users, ids)
+        # 서울 전역 매물: 사무소 계정에 돌아가며 맡긴다 (기본 샘플이 이미 있는 사무소에도 따로 넣는다)
+        agent_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM users WHERE tenant_id = %s AND active ORDER BY id", (t,)).fetchall()]
+        seoul = seed_seoul.insert(conn, t, agent_ids)
+        if has_base and not seoul:
             return {"tenant_id": t, "office": office, "created": False}
-        users = {key: admin["id"] for key, *_ in AGENTS_T1}
-        ids: dict = {}
-        _insert_listings(conn, t, LISTINGS_T1, users, ids, "마포구")
-        _seed_office(conn, t, users, ids)
-        docs = [d for d in DOCS if d["tenant"] == 1]
         for d in docs:
             rag.ingest_document(
                 conn, tenant_id=t, source_type=d["source_type"], title=d["title"], publisher=d["publisher"],
@@ -398,5 +405,6 @@ def seed_demo(admin_email: str) -> dict:
         counts = {k: conn.execute(f"SELECT count(*) AS n FROM {k} WHERE tenant_id = %s", (t,)).fetchone()["n"]
                   for k in ("listings", "customers", "deals")}
         conn.execute("INSERT INTO ingest_jobs (tenant_id, kind, status, detail, finished_at) VALUES (%s,'seed-demo','done',%s, now())",
-                     (t, f"시연 샘플: 매물 {counts['listings']}, 고객 {counts['customers']}, 거래 {counts['deals']}, 사무소 자료 {len(docs)}"))
-    return {"tenant_id": t, "office": office, "created": True, **counts, "documents": len(docs)}
+                     (t, f"시연 샘플: 매물 {counts['listings']}(서울 전역 {seoul} 추가), 고객 {counts['customers']}, "
+                         f"거래 {counts['deals']}, 사무소 자료 {len(docs)}"))
+    return {"tenant_id": t, "office": office, "created": True, **counts, "documents": len(docs), "seoul_listings": seoul}
