@@ -2,6 +2,7 @@
 
     py scripts/eval_golden.py                       # http://127.0.0.1:8000, eval/golden_qa.json
     py scripts/eval_golden.py --only law,policy --out eval/results/run.json
+    EVAL_EMAIL=... EVAL_PASSWORD=... py scripts/eval_golden.py --base https://<API>/api --golden eval/golden_qa_prod.json  # 운영
 
 지표
 - 정답률: 답할 수 있는 문항 중 답변에 정답 키워드가 있고 출처도 맞은 비율
@@ -18,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 import urllib.error
@@ -101,8 +103,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="http://127.0.0.1:8000/api")
     ap.add_argument("--golden", default=str(ROOT / "eval" / "golden_qa.json"))
-    ap.add_argument("--email", default="agent@hanul.test")
-    ap.add_argument("--password", default="demo1234", help="시드 시연 계정 비밀번호")
+    ap.add_argument("--email", default=os.environ.get("EVAL_EMAIL", "agent@hanul.test"))
+    ap.add_argument("--password", default=os.environ.get("EVAL_PASSWORD", "demo1234"),
+                    help="기본은 시드 시연 계정 비밀번호. 운영 계정은 명령줄 대신 EVAL_PASSWORD 환경변수로 넘긴다")
     ap.add_argument("--only", help="카테고리 쉼표 목록 (law,policy,office,news,acl,none)")
     ap.add_argument("--ids", help="문항 id 쉼표 목록 (예: pol-04,news-01)")
     ap.add_argument("--out", help="문항별 결과 JSON 저장 경로 (기본 eval/results/<시각>.json)")

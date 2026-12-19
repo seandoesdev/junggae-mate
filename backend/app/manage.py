@@ -47,6 +47,30 @@ def _read_password(from_stdin: bool) -> str:
     return first
 
 
+def _bootstrap(config: str, only: str | None) -> int:
+    from . import bootstrap
+
+    try:
+        plan = bootstrap.load_plan(config)
+    except (OSError, ValueError) as e:
+        print(f"실패: 설정 파일을 읽지 못했습니다 - {e}", file=sys.stderr)
+        return 1
+    db.open_pool()
+    db.init_schema()
+    failed = 0
+    if only in (None, "documents"):
+        print(f"공용 문서 {len(plan.documents)}건 (허용 라이선스: {', '.join(sorted(plan.allowed_licenses))})")
+        s = bootstrap.run_documents(plan, print)
+        print(f"→ 신규 {s['created']}, 이미 있음 {s['existing']}, 라이선스로 건너뜀 {s['skipped']}, 실패 {s['failed']}")
+        failed += s["failed"]
+    if only in (None, "public-data"):
+        print("공공데이터 수집")
+        s = bootstrap.run_public_data(plan, print)
+        print(f"→ 성공 {s['ok']}, 실패 {s['failed']} (실패한 항목은 다시 실행하면 이어서 받습니다)")
+        failed += s["failed"]
+    return 1 if failed else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m app.manage")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -55,7 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--name", required=True)
     c.add_argument("--email", required=True)
     c.add_argument("--password-stdin", action="store_true", help="비밀번호를 표준 입력 한 줄로 받는다")
+    b = sub.add_parser("bootstrap-public", help="공용 문서와 공공데이터를 설정 파일대로 적재한다 (다시 실행해도 중복 없음)")
+    b.add_argument("--config", default="data/bootstrap/public.json")
+    b.add_argument("--only", choices=["documents", "public-data"], help="한쪽만 적재한다")
     args = p.parse_args(argv)
+    if args.cmd == "bootstrap-public":
+        return _bootstrap(args.config, args.only)
     try:
         password = _read_password(args.password_stdin)
         db.open_pool()
