@@ -123,3 +123,18 @@ def test_referenced_articles_follow_same_law_only():
     have = {("001", "6", "3")}
     refs = _referenced(row, text, have)
     assert [(r["조문번호"], r["가지번호"]) for r in refs] == [("6", ""), ("7", "")]
+
+
+def test_unrelated_laws_are_not_used_or_stored(enabled, monkeypatch):
+    """의미검색 1위가 다른 분야 법이면 건너뛰고, 그 뒤의 중개 실무 법령을 기준으로 삼는다."""
+    livestock = {"법령명": "가축전염병 예방법", "조문": "제30조", "조문제목": "동물검역관의 자격 및 권한",
+                 "law_id": "888888", "조문번호": 30, "가지번호": "", "시행일자": "20261001", "발췌": "검역관은 수의사여야 한다."}
+    monkeypatch.setattr(law_mcp, "call_tool", lambda name, args: {"결과": [livestock]} if name == "search_situation" else {})
+    assert law_mcp.situation("검역 기간 계약 해제") == []
+    law_mcp._cache.clear()
+    rows = [livestock] + SITUATION["결과"]
+    monkeypatch.setattr(law_mcp, "call_tool", lambda name, args: {"결과": rows} if name == "search_situation" else {})
+    picked = law_mcp.situation("거래 신고 기한")
+    assert [r["law_id"] for r in picked] == ["012480"]
+    assert law_mcp.is_domain_law("주택임대차보호법") and law_mcp.is_domain_law("민법")
+    assert not law_mcp.is_domain_law("가축전염병 예방법") and not law_mcp.is_domain_law("수산자원관리법")
