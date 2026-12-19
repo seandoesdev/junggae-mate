@@ -99,6 +99,18 @@ def test_kapt_uses_documented_service_key_casing():
     assert "serviceKey" not in seen
 
 
+def test_kapt_single_item_body_is_read():
+    """공동주택 기본정보 V5 실제 응답은 items 없이 body.item 한 건으로 온다 (0건으로 읽던 버그)"""
+    def handler(_request: httpx.Request):
+        return httpx.Response(200, json={"response": {
+            "header": {"resultCode": "00", "resultMsg": "NORMAL SERVICE"},
+            "body": {"item": {"kaptCode": "A1002", "kaptName": "시험아파트"}}}})
+
+    with client_for(handler) as client:
+        rows = public_catalog.fetch_dataset("15058453", {"kaptCode": "A1002"}, service_key="key", client=client)
+    assert rows == [{"kaptCode": "A1002", "kaptName": "시험아파트"}]
+
+
 def test_subway_parses_json_response():
     def handler(_request: httpx.Request):
         return httpx.Response(

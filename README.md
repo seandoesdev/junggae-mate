@@ -171,6 +171,30 @@ docker compose exec app python -m app.manage create-office --office "하늘공�
 
 그 뒤 관리자가 **사무소** 화면에서 중개사 계정을 만들고, 각자 상단바의 이름을 눌러 비밀번호를 바꾼다.
 
+#### 운영 데이터 초기 적재
+
+새 운영 DB는 비어 있다(시드의 `[샘플]` 문서는 운영에 넣지 않는다). 아래 명령 하나로 공용 정책 문서와 공공데이터를 채운다.
+다시 실행해도 같은 문서는 해시로 걸러지고 공공데이터는 갱신만 되므로, 실패한 항목이 있으면 그냥 다시 실행하면 된다.
+
+```bash
+docker compose exec app python -m app.manage bootstrap-public                 # 문서 + 공공데이터
+docker compose exec app python -m app.manage bootstrap-public --only documents  # 한쪽만
+```
+
+- 목록은 `backend/data/bootstrap/public.json`. 문서는 정책브리핑(korea.kr) 정책뉴스처럼 **본문이 페이지에 있는** 공식 자료를 URL로 적는다.
+  받을 때 페이지의 공공누리 표시를 확인해 `allowed_licenses`(기본 제1유형 출처표시)만 넣고, 제4유형(변경금지)이나 표시 없는 페이지는 건너뛴다.
+  본문이 첨부 HWP/PDF에만 있는 보도자료 페이지는 본문이 짧아 실패로 남는다 → PDF 직접 주소를 쓰거나 관리자 화면에서 올린다.
+- 공공데이터: `trades`·`rents`(법정동 5자리 코드 × 최근 N개월, 이번 달 제외), `buildings`(시군구·법정동), `subway_stations`, `complexes`(K-apt 단지코드).
+  단지코드는 k-apt.go.kr에서 찾거나 공공데이터포털 '공동주택 단지 목록제공 서비스'를 활용 신청한 뒤 적는다.
+- 법령은 적재하지 않는다. 질문할 때 법제처 법령 MCP(`LAW_MCP_ENABLED=1`)로 현행 조문을 가져온다.
+- 매물·의뢰인·사무소 내부 자료는 각 사무소가 화면에서 등록한다.
+
+적재 뒤에는 운영 골든셋으로 확인한다(운영 계정 비밀번호는 명령줄이 아니라 환경변수로).
+
+```bash
+EVAL_EMAIL=admin@example.com EVAL_PASSWORD='...' py scripts/eval_golden.py --base https://api-junggae-mate.kro.kr/api --golden eval/golden_qa_prod.json
+```
+
 그다음 화면에 API 주소를 알려 준다: `cd frontend && npx wrangler pages secret put API_URL --project-name junggae-mate` → `https://api-junggae-mate.kro.kr` 입력 후 `npm run deploy`.
 
 ## 구조

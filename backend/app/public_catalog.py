@@ -173,6 +173,10 @@ def _parse_json(response: httpx.Response) -> tuple[list[dict[str, Any]], int | N
         raise PublicDataError(f"공공데이터 API 오류: {header.get('resultMsg') or code}")
     body = _dig(payload, "response", "body") or payload.get("body", {})
     raw_items = body.get("items", []) if isinstance(body, dict) else []
+    # 단건 조회(공동주택 기본정보 V5 등)는 items 없이 body.item 하나로 온다
+    if not raw_items and isinstance(body, dict) and isinstance(body.get("item"), (dict, list)):
+        single = body["item"]
+        raw_items = [single] if isinstance(single, dict) else single
     if isinstance(raw_items, dict):
         raw_items = raw_items.get("item", raw_items.get("items", []))
     if isinstance(raw_items, dict):

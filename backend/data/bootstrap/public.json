@@ -1,0 +1,68 @@
+{
+  "about": "운영 DB 초기 적재 목록. python -m app.manage bootstrap-public --config data/bootstrap/public.json. 문서는 받을 때 공공누리 표시를 다시 확인해 allowed_licenses에 든 유형만 넣는다. 날짜는 원문 게시일(YYYY-MM-DD).",
+  "allowed_licenses": ["KOGL-1"],
+  "documents": [
+    {
+      "url": "https://www.korea.kr/briefing/policyBriefingView.do?newsId=156722073",
+      "title": "주택시장 안정화 대책 (10.15 관계부처 합동 브리핑)",
+      "source_type": "policy", "publisher": "기획재정부·국토교통부·금융위원회 (대한민국 정책브리핑)",
+      "published_at": "2025-10-15", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148950959",
+      "title": "서울·경기 12곳 주담대 한도 축소, 1주택자 전세대출 DSR 반영",
+      "source_type": "policy", "publisher": "대한민국 정책브리핑",
+      "published_at": "2025-10-15", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148936821",
+      "title": "신생아 특례 대출 소득요건, 맞벌이 연소득 2억 원까지 확대",
+      "source_type": "policy", "publisher": "국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2024-11-28", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148935934",
+      "title": "수도권 아파트 디딤돌대출 한도 축소 (맞춤형 관리방안)",
+      "source_type": "policy", "publisher": "국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2024-11-06", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/customizedNewsView.do?newsId=148921012",
+      "title": "신혼부부 버팀목·디딤돌대출 소득요건 완화",
+      "source_type": "policy", "publisher": "국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2023-10-05", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148970348",
+      "title": "전월세 안심신탁 출시",
+      "source_type": "policy", "publisher": "국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2026-08-20", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148978205",
+      "title": "주택연금 가입자 수도권 주택 임대 후 비수도권 이주 지원",
+      "source_type": "policy", "publisher": "금융위원회·국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2026-12-17", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/briefing/actuallyView.do?newsId=148953162",
+      "title": "국토부 설명: 6.27 대책 이후 신생아특례대출 급감 보도는 사실과 다름",
+      "source_type": "news", "publisher": "국토교통부 (대한민국 정책브리핑)",
+      "published_at": "2025-10-27", "region": "전국"
+    },
+    {
+      "url": "https://www.korea.kr/news/policyNewsView.do?newsId=148968271",
+      "title": "'5극 3특' 중심 국토공간 대개혁, 3기 신도시 등 조기 착공",
+      "source_type": "news", "publisher": "대한민국 정책브리핑",
+      "published_at": "2026-07-16", "region": "전국"
+    }
+  ],
+  "public_data": {
+    "trades": {"lawd_cd": ["11440", "11410"], "months": 3},
+    "rents": {"lawd_cd": ["11440", "11410"], "months": 3},
+    "complexes_note": "K-apt 단지코드(예: A1xxxxxxx). 공동주택관리정보시스템(k-apt.go.kr)에서 찾거나, 공공데이터포털 '공동주택 단지 목록제공 서비스'를 활용 신청한 뒤 채운다",
+    "complexes": [],
+    "buildings": [{"sigungu_cd": "11440", "bjdong_cd": "10100"}],
+    "subway_stations": ["공덕", "마포", "애오개", "대흥", "신촌", "이대"]
+  }
+}
