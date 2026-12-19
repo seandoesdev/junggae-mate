@@ -40,6 +40,27 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  rag-refresh:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://mate:${POSTGRES_PASSWORD:-mate}@db:5432/mate
+      LAW_MCP_ENABLED: ${LAW_MCP_ENABLED:-1}
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "-m", "app.rag_refresh"]
+    healthcheck:
+      disable: true
+    volumes:
+      - rawdocs:/data/raw
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
+
   # ── 선택: API 서버 HTTPS — docker compose --profile https up -d (또는 .env에 COMPOSE_PROFILES=https) ──
   # nginx가 443으로 받아 app:8000으로 넘긴다. 인증서는 acme가 Let's Encrypt에서 443의 TLS-ALPN-01로 받는다 (80 불필요)
 
