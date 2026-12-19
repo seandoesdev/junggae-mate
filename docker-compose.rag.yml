@@ -1,0 +1,22 @@
+# docker compose -f docker-compose.yml -f docker-compose.rag.yml up -d --build
+services:
+  rag-refresh:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://mate:${POSTGRES_PASSWORD:-mate}@db:5432/mate
+      LAW_MCP_ENABLED: ${LAW_MCP_ENABLED:-1}
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "-m", "app.rag_refresh"]
+    healthcheck:
+      disable: true
+    volumes:
+      - rawdocs:/data/raw
+    depends_on:
+      app:
+        condition: service_healthy
+    restart: unless-stopped
