@@ -5,8 +5,10 @@
 - **지도**: 매물이 고객과의 거래에서 어느 단계에 있는지(소개 → 방문 → 협의 → 계약 → 완료)를 색과 칸으로 보여 줍니다.
 - **고객 자료**: 비교표와 문의 답변을 근거 출처가 달린 문서로 만들고, 승인한 판만 인쇄·PDF나 링크로 고객에게 보냅니다.
 
-구성은 **웹 화면 + FastAPI 애플리케이션 1개 + PostgreSQL(pgvector) 1개**입니다. 캐시, 메시지 큐, 별도 벡터 DB는 두지 않습니다.
+구성은 **웹 화면 + FastAPI + 자동 수집기(rag-refresh) + PostgreSQL(pgvector)**입니다. 캐시, 메시지 큐, 별도 벡터 DB는 두지 않습니다.
 설계 배경은 `docs/redesign.md`, API 계약은 `docs/API.md`, 클릭 시안은 `docs/prototype/index.html`에 있습니다.
+
+[RAG 운영 가이드](docs/RAG_OPERATIONS.md)에서 자동 수집 주기, 벡터 적재 확인 SQL, 자료실·채팅·관리자 화면 점검과 배포 절차를 확인할 수 있습니다.
 
 ## 실행 (Docker)
 
@@ -186,7 +188,7 @@ docker compose exec app python -m app.manage bootstrap-public --only documents  
   본문이 첨부 HWP/PDF에만 있는 보도자료 페이지는 본문이 짧아 실패로 남는다 → PDF 직접 주소를 쓰거나 관리자 화면에서 올린다.
 - 공공데이터: `trades`·`rents`(법정동 5자리 코드 × 최근 N개월, 이번 달 제외), `buildings`(시군구·법정동), `subway_stations`, `complexes`(K-apt 단지코드).
   단지코드는 k-apt.go.kr에서 찾거나 공공데이터포털 '공동주택 단지 목록제공 서비스'를 활용 신청한 뒤 적는다.
-- 법령은 적재하지 않는다. 질문할 때 법제처 법령 MCP(`LAW_MCP_ENABLED=1`)로 현행 조문을 가져온다.
+- `bootstrap-public`의 기본 목록과 별도로 `rag-refresh`가 뉴스·정책을 회차 종료 3시간 뒤 다시 수집한다. 법령 MCP(`LAW_MCP_ENABLED=1`)는 주요 실무 질문을 약 하루마다 조회하고, 정책·법령 질문 때도 조회해 받은 조문을 공용 문서로 저장한다.
 - 매물·의뢰인·사무소 내부 자료는 각 사무소가 화면에서 등록한다.
 
 적재 뒤에는 운영 골든셋으로 확인한다(운영 계정 비밀번호는 명령줄이 아니라 환경변수로).
