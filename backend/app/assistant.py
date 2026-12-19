@@ -581,6 +581,8 @@ _OFFICE_RE = re.compile(r"([가-힣A-Za-z0-9]{2,15})(?:공인중개사사무소|
 # 미래 수치를 맞혀 달라는 질문 ('기준금리는 얼마가 될까요', '집값 오를까요'). '한강 전망' 같은 말과 겹치지 않게 좁게 잡는다
 _FORECAST_RE = re.compile(r"오를까|내릴까|떨어질까|오를지|내릴지|얼마가 될까|얼마나 (?:오를|내릴|떨어질)|예측해|예측하면|예측치|전망치")
 _GENERIC_OFFICE = {"한국", "대한", "서울시", "개업", "소속", "일반", "법인", "외국인", "중개", "부동산", "우리", "저희", "담당", "전문"}
+# 우리 사무소의 내부 기준·원칙을 묻는 질문. 답은 사무소 자료에만 있으므로 법령·정책으로 바꿔 답하지 않는다
+_OWN_OFFICE_RE = re.compile(r"(?:우리|저희)\s*(?:중개)?(?:사무소|사무실|회사)|사무소\s*(?:내부|자체)|내부\s*(?:기준|규정|방침|원칙|지침|정책)")
 
 
 def _other_office(q: str, tenant_name: str) -> str | None:
@@ -626,6 +628,12 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     listing_intent = has_conditions(f) or bool(f["wants"]) or any(w in q for w in LISTING_WORDS)
     f = drop(_merge_customer(f, customer, listing_intent), dropped or [])
     policy_q = rag.is_policy_question(q) or f["first_home"]
+    # '우리 사무소 내부 기준' 같은 질문은 사무소 자료에서만 찾는다. 단어가 겹친 법령(예: 중개보수 → 공인중개사법)으로
+    # 바꿔 답하면 사무소 기준인 것처럼 읽힌다. 매물 찾기('우리 사무소 매물')는 그대로 매물 검색으로 간다
+    own_office = not quote_id and not listing_intent and bool(_OWN_OFFICE_RE.search(q))
+    if own_office:
+        cfg = {**cfg, "source_types": [t for t in cfg["source_types"] if t == "office"]}
+        policy_q = False
     market_q = any(w in q for w in MARKET_WORDS)
     want = {k: any(w in q for w in ws) for k, ws in STRUCT_WORDS.items()}
     # 전세·월세 질문의 금액은 보증금 조건이다 (parse_query가 거래 종류를 함께 잡아 _unmet에서 보증금과 비교).
@@ -663,6 +671,14 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     else:
         quoted = None
     hits = [h for h in _dedupe(hits) if h is quoted or h["source_type"] in cfg["source_types"]]  # 명시 인용은 설정 밖 자료도 유지
+    if own_office and not hits:
+        body = Body()
+        body.say("우리 사무소 자료에서 이 내용을 찾지 못했습니다. 사무소 내부 기준은 등록한 사무소 자료로만 안내합니다. "
+                 "관리자가 자료실에 기준 문서를 올리면 그 내용으로 답해 드립니다.", [])
+        return {**body.result(), "listings": [],
+                "gate": {"status": "insufficient", "messages": ["사무소 자료에 근거가 없습니다."]},
+                "generator": "template", "title": "문의 답변", "query": q, "understood": [], "relaxed": False,
+                "related": [], "listing_intent": False, "routes": ["document"], "stale_count": 0, "place": None}
     gate = (rag.evidence_gate(hits, as_of=as_of, policy_question=policy_q) if doc_q
             else {"status": "ok", "messages": [], "evidence": {}, "findings": []})
     ev_of = lambda h: gate["evidence"][f"c{h['id']}"]  # noqa: E731
