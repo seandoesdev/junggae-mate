@@ -317,7 +317,10 @@ def test_compare_needs_linked_listings(client, kim):
 
 def test_library(client, kim):
     docs = client.get("/api/documents", headers=kim).json()
-    assert docs[0]["type"] == "law" and all(d["first_chunk"] for d in docs)
+    assert all(d["first_chunk"] for d in docs)
+    keys = [(d["indexed_at"], d["id"]) for d in docs]
+    assert keys == sorted(keys, reverse=True)  # 최근 적재순
+    assert not any(d["public_source"] for d in docs if d["title"].startswith("[샘플]") or d["type"] == "office")
     assert {d["type"] for d in client.get("/api/documents", params={"type": "news"}, headers=kim).json()} == {"news"}
     news = client.get("/api/evidence/search", params={"q": "생애최초 시행", "type": "news"}, headers=kim).json()["items"]
     assert news and all(e["type"] == "news" and e["note"] for e in news)
