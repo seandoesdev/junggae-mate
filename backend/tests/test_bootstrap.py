@@ -154,6 +154,14 @@ def test_seed_demo_fills_existing_office_without_touching_public_data(database):
         assert all(places.distance_m(x["lat"], x["lng"], *places.GU_CENTER[x["district"]]) < 8000 for x in rows)
         assert any(x["jeonse_deposit"] for x in rows) and any(x["monthly_rent"] for x in rows)
         assert {"apartment", "officetel", "villa"} <= {x["property_type"] for x in rows}
+        # 서울 매물에 묶인 샘플 거래: 마포구 밖에서도 모든 단계가 거래 화면에 보인다
+        deals = conn.execute("""SELECT d.stage, l.district, l.label, c.district AS want, c.budget_max,
+                                       coalesce(l.price, l.jeonse_deposit, l.monthly_deposit) AS money
+                                FROM deals d JOIN listings l ON l.id = d.listing_id JOIN customers c ON c.id = d.customer_id
+                                WHERE d.tenant_id = %s AND l.label LIKE 'S%%'""", (r["tenant_id"],)).fetchall()
+        assert len(deals) == r["seoul_deals"] >= 10
+        assert {x["stage"] for x in deals} == {"intro", "visit", "nego", "contract", "done", "dropped"}
+        assert len({x["district"] for x in deals}) >= 6 and all(x["money"] <= x["budget_max"] for x in deals)
     assert seed_demo("demo-admin@office.test")["created"] is False
     with pytest.raises(ValueError):
         seed_demo("nobody@office.test")

@@ -155,3 +155,93 @@ def insert(conn, tenant_id: int, agent_ids: list[int]) -> int:
                 conn.execute("INSERT INTO listing_price_history (listing_id, price, changed_at) VALUES (%s,%s,%s)",
                              (lid, p, at))
     return len(rows)
+
+
+# 서울 전역 샘플 고객과 거래. 거래 화면(소개 → 방문 → 협의 → 계약 → 완료)에 마포구 밖 매물도 보이게 한다.
+# 고객 이름·연락처는 가상이다. 조건(예산·면적·도보)은 그 고객에게 묶인 매물 값으로 맞춘다.
+CUSTOMERS = [  # 이름, 연락처(가림), 찾는 구, 거래 종류, 바라는 점
+    ("서지우", "010-****-3108", "강남구", "아파트 매수", ["학원가", "역세권"]),
+    ("문태오", "010-****-6625", "송파구", "아파트 매수", ["공원"]),
+    ("배수아", "010-****-4471", "성동구", "아파트 매수", ["역세권", "신축"]),
+    ("임도윤", "010-****-9032", "노원구", "아파트 매수", ["통학", "조용한 주거지"]),
+    ("조은서", "010-****-2759", "은평구", "아파트 매수", ["공원"]),
+    ("신하린", "010-****-5186", "영등포구", "전세", ["역세권"]),
+    ("권시우", "010-****-7340", "서초구", "전세", ["통학"]),
+    ("장우진", "010-****-8813", "관악구", "월세", ["역세권"]),
+]
+# 고객마다 매물 두 건까지 묶는다: (단계, 다음 할 일 또는 무산 사유, 단계 바뀐 날)
+DEAL_STEPS = [
+    [("nego", "매도인에게 가격 조정안 전달", "2026-12-15"), ("dropped", "주차 대수 부족", "2026-12-03")],
+    [("contract", "12/28 중도금", "2026-12-10"), ("intro", "평면도 전달", "2026-12-16")],
+    [("visit", "주말 오전 방문", "2026-12-14"), ("intro", "관심 여부 전화 확인", "2026-12-17")],
+    [("done", "12/12 잔금 완료", "2026-12-12")],
+    [("intro", "단지 사진 전달", "2026-12-17"), ("visit", "평일 저녁 방문", "2026-12-13")],
+    [("nego", "보증금·입주일 조율", "2026-12-11"), ("dropped", "보증금 한도 초과", "2026-12-05")],
+    [("visit", "학교 동선 함께 확인", "2026-12-15")],
+    [("contract", "1/5 입주", "2026-12-09"), ("intro", "관리비 내역 전달", "2026-12-16")],
+]
+_MODE = {"아파트 매수": "sale", "전세": "jeonse", "월세": "monthly"}
+
+
+def _mode_of(r: dict) -> str:
+    return "sale" if r["price"] is not None else "jeonse" if r["jeonse_deposit"] is not None else "monthly"
+
+
+def _pick(rows: list[dict], gu: str, mode: str, n: int) -> list[dict]:
+    """찾는 구에서 그 거래 종류 매물을 고른다. 없으면 같은 종류가 있는 가장 가까운 순서의 구에서 고른다"""
+    def ok(r):
+        return _mode_of(r) == mode and (mode != "sale" or r["property_type"] == "apartment")
+    same = [r for r in rows if r["district"] == gu and ok(r)]
+    if len(same) < n:
+        same += [r for r in rows if r["district"] != gu and ok(r)][: n - len(same)]
+    return same[:n]
+
+
+def insert_deals(conn, tenant_id: int) -> int:
+    """서울 전역 샘플 매물에 샘플 고객과 거래·상담 기록을 넣는다. 이미 넣었거나 서울 매물이 없으면 0"""
+    if conn.execute("SELECT 1 FROM customers WHERE tenant_id = %s AND name = %s LIMIT 1",
+                    (tenant_id, CUSTOMERS[0][0])).fetchone():
+        return 0
+    have = {r["label"]: r for r in conn.execute(
+        "SELECT id, label, agent_id FROM listings WHERE tenant_id = %s AND source = %s AND label LIKE %s",
+        (tenant_id, SOURCE, LABEL_PREFIX + "%")).fetchall()}
+    if not have:
+        return 0
+    rows = [r for r in build(tenant_id) if r["label"] in have]
+    made = 0
+    for (name, phone, gu, deal_type, prefs), steps in zip(CUSTOMERS, DEAL_STEPS):
+        mode = _MODE[deal_type]
+        picks = _pick(rows, gu, mode, len(steps))
+        if not picks:
+            continue
+        gu = picks[0]["district"]  # 찾는 구에 맞는 매물이 없어 옆 구에서 골랐으면 고객 조건도 그 구로 맞춘다
+        agent = have[picks[0]["label"]]["agent_id"]
+        money = [r["price"] or r["jeonse_deposit"] or r["monthly_deposit"] for r in picks]
+        budget = _round(max(money) * 1.05, 1000)
+        rent_max = max(r["monthly_rent"] for r in picks) + 10 if mode == "monthly" else None
+        area_min = int(min(r["area_m2"] for r in picks) // 5 * 5)
+        walk = max(r["station_walk_min"] for r in picks) + 3
+        cid = conn.execute(
+            """INSERT INTO customers (tenant_id, agent_id, name, deal_type, phone, budget_max, monthly_rent_max, area_min,
+                                      district, station_walk_max, preferences, privacy_consent_at, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'2026-11-20 10:00+09','2026-11-20 10:00+09') RETURNING id""",
+            (tenant_id, agent, name, deal_type, phone, budget, rent_max, area_min, gu, walk, prefs)).fetchone()["id"]
+        for r, (stage, note, changed) in zip(picks, steps):
+            dropped = stage == "dropped"
+            did = conn.execute(
+                """INSERT INTO deals (tenant_id, listing_id, customer_id, agent_id, stage, next_action, dropped_reason,
+                                      stage_changed_at, created_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'2026-11-25 10:00+09') RETURNING id""",
+                (tenant_id, have[r["label"]]["id"], cid, agent, stage, None if dropped else note,
+                 note if dropped else None, f"{changed} 10:00+09")).fetchone()["id"]
+            conn.execute("INSERT INTO deal_events (deal_id, from_stage, to_stage, user_id, at) VALUES (%s, NULL, %s, %s, %s)",
+                         (did, stage, agent, f"{changed} 10:00+09"))
+            made += 1
+        cond = f"예산 {budget / 10000:g}억" if budget >= 10000 else f"보증금 {budget:,}만원"
+        if rent_max:
+            cond += f"·월세 {rent_max}만원"
+        conn.execute("INSERT INTO activities (customer_id, user_id, text, at) VALUES (%s,%s,%s,'2026-11-20 14:00+09')",
+                     (cid, agent, f"1차 상담. {gu} {deal_type}, {cond} 이내, 전용 {area_min}㎡ 이상, 역 도보 {walk}분 이내"))
+        conn.execute("INSERT INTO activities (customer_id, user_id, text, at) VALUES (%s,%s,%s,%s)",
+                     (cid, agent, f"{picks[0]['title']} 소개", f"{steps[0][2]} 10:00+09"))
+    return made
