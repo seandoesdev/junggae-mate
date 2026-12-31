@@ -17,6 +17,16 @@ def client():
         yield c
 
 
+def test_public_config_exposes_naver_client_id_but_never_secret(client):
+    """지도 스크립트에 실을 Client ID는 로그인 없이 알려 주고, Client Secret은 어떤 공개 응답에도 넣지 않는다"""
+    for path in ("/api/public-config", "/config.json"):
+        res = client.get(path)
+        assert res.status_code == 200, res.text
+        assert res.json()["naverMapClientId"] == "test-naver-client-id"
+        assert res.headers["cache-control"] == "no-store"
+        assert "test-naver-secret-must-not-leak" not in res.text
+
+
 def test_cors_allows_configured_frontend_origins_only(client):
     """화면을 Cloudflare 등 다른 주소에서 내려줄 때: 허용한 화면만 API를 부를 수 있다 (Bearer 헤더, 쿠키 없음)"""
     origin = "https://app.example.test"
@@ -151,13 +161,13 @@ def test_library_respects_acl(client, kim, other):
 
 def test_listing_stage_and_scope(client, kim, park):
     items = {l["label"]: l for l in client.get("/api/listings", headers=kim).json()["items"]}
-    assert len(items) == 12
+    assert len(items) == 16
     assert (items["A"]["stage"], items["A"]["active_deals"]) == ("nego", 2)
     assert items["G"]["stage"] == "contract" and items["L"]["stage"] == "done" and items["E"]["stage"] == "available"
     assert items["A"]["agent_name"] == "김선용" and items["A"]["mine"] and not items["D"]["mine"]
     mine = {l["label"] for l in client.get("/api/listings", params={"mine": "true"}, headers=kim).json()["items"]}
-    assert mine == {"A", "B", "C", "E", "G", "J"}
-    assert {l["label"] for l in client.get("/api/listings", params={"mine": "true"}, headers=park).json()["items"]} == {"D", "F", "K"}
+    assert mine == {"A", "B", "C", "E", "G", "J", "O"}
+    assert {l["label"] for l in client.get("/api/listings", params={"mine": "true"}, headers=park).json()["items"]} == {"D", "F", "K", "M"}
 
 
 def test_listing_checks_use_documents(client, kim, L):
@@ -187,7 +197,7 @@ def test_listing_register_edit_close_permissions(client, kim, park, admin):
             "price": 79000, "area_m2": 59.5, "lat": 37.556, "lng": 126.905, "station": "망원역", "station_walk_min": 6}
     assert client.post("/api/listings", headers=kim, json={**body, "lat": 10}).status_code == 422
     new = client.post("/api/listings", headers=kim, json=body).json()
-    assert new["mine"] and new["stage"] == "available" and new["label"] == "M"
+    assert new["mine"] and new["stage"] == "available" and new["label"] == "Q"
     assert client.put(f"/api/listings/{new['id']}", headers=park, json=body).status_code == 403
     upd = client.put(f"/api/listings/{new['id']}", headers=admin, json={**body, "price": 77000}).json()
     assert [h["price"] for h in upd["price_history"]] == [79000, 77000]
@@ -198,8 +208,8 @@ def test_listing_register_edit_close_permissions(client, kim, park, admin):
 # ---------- 고객 ----------
 
 def test_customers(client, kim, park, C):
-    assert len(client.get("/api/customers", headers=kim).json()) == 7
-    assert {c["name"] for c in client.get("/api/customers", params={"mine": "true"}, headers=park).json()} == {"최유나", "오지훈"}
+    assert len(client.get("/api/customers", headers=kim).json()) == 9
+    assert {c["name"] for c in client.get("/api/customers", params={"mine": "true"}, headers=park).json()} == {"최유나", "오지훈", "정다은"}
     d = client.get(f"/api/customers/{C['김하늘']}", headers=kim).json()
     assert d["customer"]["top_stage"] == "nego" and d["customer"]["first_home"]
     assert {x["listing"]["label"] for x in d["deals"]} == {"A", "B", "E"}
@@ -307,7 +317,10 @@ def test_compare_needs_linked_listings(client, kim):
 
 def test_library(client, kim):
     docs = client.get("/api/documents", headers=kim).json()
-    assert docs[0]["type"] == "law" and all(d["first_chunk"] for d in docs)
+    assert all(d["first_chunk"] for d in docs)
+    keys = [(d["indexed_at"], d["id"]) for d in docs]
+    assert keys == sorted(keys, reverse=True)  # 최근 적재순
+    assert not any(d["public_source"] for d in docs if d["title"].startswith("[샘플]") or d["type"] == "office")
     assert {d["type"] for d in client.get("/api/documents", params={"type": "news"}, headers=kim).json()} == {"news"}
     news = client.get("/api/evidence/search", params={"q": "생애최초 시행", "type": "news"}, headers=kim).json()["items"]
     assert news and all(e["type"] == "news" and e["note"] for e in news)
@@ -541,10 +554,11 @@ def test_structured_evidence_routing(client, kim, L):
     src = next(s for s in rent["sources"] if s["id"] == f"r{L['A']}")
     assert src["kind"] == "structured" and src["source_id"] == "15126474" and src["value"]["jeonse_count"] == 3
     assert set(_tokens(rent["opinion"])) <= {s["id"] for s in rent["sources"]}
-    # 전세 금액은 매매 가격 조건으로 쓰지 않는다
+    # 전세 금액은 보증금 조건: 전세로 내놓은 매물만, 보증금과 비교한다 (매매가와 비교하지 않음)
     budget = client.post("/api/search", headers=kim, json={"q": "마포구 전세 5억 이하"}).json()
-    assert "price" not in {c["key"] for c in budget["understood"]}
-    assert any("매매 매물 가격 조건으로 쓰지 않았습니다" in t for t in budget["to_check"])
+    chips = {c["key"]: c["label"] for c in budget["understood"]}
+    assert chips["deal"] == "전세" and chips["price"] == "보증금 5억 이하"
+    assert {l["label"] for l in budget["listings"]} == {"N"}   # M(전세 5.2억)은 넘고, 매매만 내놓은 매물·완료된 L은 빠진다
     # 연결된 단지(K-apt)와 역(TAGO)
     cx = client.post("/api/search", headers=kim, json={"q": "마포한강뷰 세대수랑 몇 호선이야?"}).json()
     assert {"complex", "station"} <= set(cx["routes"]) and "612세대" in cx["opinion"] and "6호선" in cx["opinion"]
@@ -688,3 +702,389 @@ def test_compare_report_includes_linked_complex(client, kim, C):
     rep = client.post(f"/api/customers/{C['김하늘']}/reports", headers=kim, json={"kind": "compare"}).json()
     a = next(l for l in rep["listings"] if l["label"] == "A")
     assert a["public"]["complex"]["household_count"] == 612 and "612세대" in rep["opinion"]
+
+
+# ---------- PRD 1단계: 전월세 매물·의뢰인·연락처 보호·계정 정지 ----------
+
+def _cid(client, h, name):
+    return next(c["id"] for c in client.get("/api/customers", headers=h).json() if c["name"] == name)
+
+
+def ids_of(client, h, label):
+    return next(l["id"] for l in client.get("/api/listings", headers=h).json()["items"] if l["label"] == label)
+
+
+def test_rental_listings_register_filter_and_validate(client, kim, park):
+    base = {"title": "망원 빌라 전세", "property_type": "villa", "address": "서울 마포구 망원로 9", "district": "마포구",
+            "area_m2": 42.0, "lat": 37.556, "lng": 126.905}
+    # 금액 없음 · 월세 반쪽 · 아파트인데 단지 이름 없음 → 422
+    assert client.post("/api/listings", headers=kim, json=base).status_code == 422
+    assert client.post("/api/listings", headers=kim, json={**base, "monthly_rent": 50}).status_code == 422
+    assert client.post("/api/listings", headers=kim, json={**base, "property_type": "apartment", "jeonse_deposit": 20000}).status_code == 422
+    v = client.post("/api/listings", headers=kim, json={**base, "jeonse_deposit": 21000, "maintenance_fee": 6, "move_in": "즉시"}).json()
+    assert v["deal_types"] == ["jeonse"] and v["price"] is None and v["price_text"] == "전세 2.1억"
+    assert v["complex_name"] == "망원 빌라 전세"          # 빌라는 단지 이름을 비우면 매물 이름을 쓴다
+    assert [h["price"] for h in v["price_history"]] == [21000]
+
+    jeonse = client.get("/api/listings", params={"deal": "jeonse"}, headers=kim).json()["items"]
+    assert jeonse and all("jeonse" in l["deal_types"] for l in jeonse)
+    cheap = client.get("/api/listings", params={"deal": "jeonse", "max_price": 30000}, headers=kim).json()["items"]
+    assert all(l["jeonse_deposit"] <= 30000 for l in cheap) and {"N", v["label"]} <= {l["label"] for l in cheap}
+    monthly = {l["label"]: l for l in client.get("/api/listings", params={"deal": "monthly"}, headers=kim).json()["items"]}
+    assert set(monthly) == {"O", "P"} and monthly["O"]["price_text"] == "월세 1,000만/75"
+    both = next(l for l in client.get("/api/listings", headers=kim).json()["items"] if l["label"] == "L")
+    assert both["deal_types"] == ["sale", "jeonse"] and both["price_text"] == "매매 6.4억 · 전세 3.8억"
+    client.post(f"/api/listings/{v['id']}/close", headers=kim)
+
+
+def test_rental_customers_match_by_deal_type(client, kim, park):
+    jd = _cid(client, park, "정다은")      # 전세, 보증금 3억, 전용 45㎡↑, 역 10분
+    got = {l["label"] for l in client.get(f"/api/customers/{jd}/matches", headers=park).json()["items"]}
+    assert got == {"N"}
+    hj = _cid(client, kim, "한지훈")       # 월세, 보증금 3천, 월 80만
+    assert {l["label"] for l in client.get(f"/api/customers/{hj}/matches", headers=kim).json()["items"]} == {"O"}
+    # 질문 검색: 월세 조건
+    r = client.post("/api/search", headers=kim, json={"q": "마포구 월세 보증금 3000만 월 80만 이하"}).json()
+    chips = {c["key"]: c["label"] for c in r["understood"]}
+    assert chips["deal"] == "월세" and chips["rent"] == "월세 80만 원 이하" and chips["price"] == "보증금 3,000만 이하"
+    assert {l["label"] for l in r["listings"]} == {"O"}
+    # 고객 자료(비교표)도 고객의 거래 종류로 금액을 쓴다
+    rep_ = client.post(f"/api/customers/{jd}/reports", headers=park, json={"kind": "compare", "listing_ids": [ids_of(client, park, "N")]})
+    assert rep_.status_code == 201, rep_.text
+    assert "전세 2.8억" in rep_.json()["opinion"]
+
+
+def test_customer_phone_is_encrypted_masked_and_audited(client, kim, park, admin):
+    with tx() as conn:
+        assert conn.execute("SELECT count(*) AS n FROM customers WHERE phone IS NOT NULL").fetchone()["n"] == 0
+        enc = conn.execute("SELECT phone_enc FROM customers WHERE name = '정다은'").fetchone()["phone_enc"]
+    assert enc and "0000" not in enc
+    jd = _cid(client, park, "정다은")
+    c = client.get(f"/api/customers/{jd}", headers=kim).json()["customer"]
+    assert c["phone"] == "***-****-4444" and c["has_phone"] and not c["phone_hidden"]
+    assert client.post(f"/api/customers/{jd}/phone", headers=kim).json() == {"phone": "010-0000-4444"}
+    with tx() as conn:
+        ev = conn.execute("SELECT payload FROM audit_events WHERE event = 'customer.phone_viewed' AND entity_id = %s",
+                          (jd,)).fetchall()
+    assert ev and all("010" not in str(e["payload"]) for e in ev)
+
+    # 새 번호 저장 · 비우면 유지 · 개인정보 동의 시각 기록
+    body = {"name": "정다은", "deal_type": "전세", "budget_max": 30000, "area_min": 45, "district": "마포구",
+            "station_walk_max": 10, "preferences": ["역세권"], "privacy_consent": True}
+    keep = client.put(f"/api/customers/{jd}", headers=park, json=body).json()["customer"]
+    assert keep["phone"] == "***-****-4444" and keep["privacy_consent_at"]
+    new = client.put(f"/api/customers/{jd}", headers=park, json={**body, "phone": "010-0000-9876"}).json()["customer"]
+    assert new["phone"] == "***-****-9876"
+
+    # 사무소 설정: 연락처는 담당·관리자만
+    assert client.put("/api/office/settings", headers=kim, json={"contact_owner_only": True}).status_code == 403
+    assert client.put("/api/office/settings", headers=admin, json={"contact_owner_only": True}).json()["contact_owner_only"]
+    hidden = client.get(f"/api/customers/{jd}", headers=kim).json()["customer"]
+    assert hidden["phone"] is None and hidden["phone_hidden"]
+    assert client.post(f"/api/customers/{jd}/phone", headers=kim).status_code == 403
+    assert client.put(f"/api/customers/{jd}", headers=kim, json={**body, "phone": "010-1111-1111"}).status_code == 403
+    assert client.get(f"/api/customers/{jd}", headers=park).json()["customer"]["phone"] == "***-****-9876"
+    assert client.post(f"/api/customers/{jd}/phone", headers=admin).status_code == 200
+    client.put("/api/office/settings", headers=admin, json={"contact_owner_only": False})
+
+
+def test_mandate_owner_and_secrets(client, kim, park, admin, other):
+    a = ids_of(client, kim, "A")
+    m = client.get(f"/api/listings/{a}/mandate", headers=park).json()
+    assert not m["can_edit"] and m["mandate"]["kind"] == "exclusive" and m["mandate"]["occupancy"] == "tenant"
+    assert m["mandate"]["owner"]["phone"] == "***-****-1111" and m["mandate"]["has_access"]
+    assert "1234" not in str(m)                                   # 출입 정보는 가림 표시도 없이 '있음'만
+    assert client.post(f"/api/listings/{a}/mandate/reveal", headers=park, json={"field": "access"}).json()["value"].startswith("공동현관")
+    assert client.post(f"/api/listings/{a}/mandate/reveal", headers=other, json={"field": "access"}).status_code == 404
+    with tx() as conn:
+        ev = conn.execute("SELECT payload FROM audit_events WHERE event = 'listing.secret_viewed' AND entity_id = %s", (a,)).fetchall()
+    assert ev and ev[-1]["payload"] == {"field": "access"}
+
+    # 매물 담당이 아니면 의뢰 조건을 못 바꾼다. 새 의뢰인을 적어 저장
+    b = ids_of(client, kim, "B")
+    body = {"owner": {"name": "강민수", "phone": "010-0000-7777", "privacy_consent": True}, "kind": "general",
+            "occupancy": "owner", "visit_rule": "주말 오전", "access": "현관 5678#", "price_flex": "500만 원 조정 가능"}
+    assert client.put(f"/api/listings/{b}/mandate", headers=park, json=body).status_code == 403
+    assert client.put(f"/api/listings/{b}/mandate", headers=kim, json={**body, "owner_id": 1}).status_code == 422
+    saved = client.put(f"/api/listings/{b}/mandate", headers=kim, json=body).json()["mandate"]
+    assert saved["owner"]["name"] == "강민수" and saved["owner"]["privacy_consent_at"] and saved["price_flex"] == "500만 원 조정 가능"
+    owners = client.get("/api/owners", params={"q": "강민"}, headers=park).json()
+    assert [o["name"] for o in owners] == ["강민수"] and owners[0]["phone"] == "***-****-7777"
+    assert client.get("/api/owners", headers=other).json() == []   # 다른 사무소의 의뢰인은 보이지 않는다
+    # 비우면 출입 정보 유지
+    again = client.put(f"/api/listings/{b}/mandate", headers=kim,
+                       json={"owner_id": owners[0]["id"], "kind": "exclusive", "ends_on": "2027-01-31", "occupancy": "owner"}).json()["mandate"]
+    assert again["has_access"] and again["kind"] == "exclusive" and again["days_left"] > 0
+    assert client.put(f"/api/listings/{b}/mandate", headers=kim, json={"owner_id": owners[0]["id"], "kind": "general",
+                      "starts_on": "2027-02-01", "ends_on": "2027-01-01"}).status_code == 422
+
+    # 의뢰인 이름·연락처는 질문 검색 답변에 나오지 않는다
+    ans = client.post("/api/search", headers=kim, json={"q": "마포한강뷰 매물 알려줘"}).json()
+    assert "최영호" not in str(ans) and "1111" not in ans["opinion"]
+
+    # 거래 종료하면 출입 정보를 지운다
+    client.post(f"/api/listings/{b}/close", headers=kim)
+    assert not client.get(f"/api/listings/{b}/mandate", headers=kim).json()["mandate"]["has_access"]
+    with tx() as conn:
+        conn.execute("UPDATE listings SET status = 'active' WHERE id = %s", (b,))
+
+
+def test_admin_creates_disables_and_transfers_accounts(client, kim, admin):
+    assert client.get("/api/admin/users", headers=kim).status_code == 403
+    new = client.post("/api/admin/users", headers=admin, json={"name": "서지수", "email": "Seo@hanul.test", "password": "seo-12345"})
+    assert new.status_code == 201, new.text
+    assert new.json()["role"] == "agent"
+    assert client.post("/api/admin/users", headers=admin, json={"name": "중복", "email": "seo@hanul.test", "password": "seo-12345"}).status_code == 409
+    tok = client.post("/api/auth/login", json={"email": "seo@hanul.test", "password": "seo-12345"}).json()["access_token"]
+    seo = {"Authorization": f"Bearer {tok}"}
+    cid = client.post("/api/customers", headers=seo, json={"name": "인계고객", "phone": "010-0000-0001"}).json()["id"]
+    lst = client.post("/api/listings", headers=seo, json={
+        "title": "인계 매물", "property_type": "oneroom", "address": "서울 마포구 인계로 1", "district": "마포구",
+        "monthly_deposit": 500, "monthly_rent": 50, "area_m2": 20, "lat": 37.55, "lng": 126.95}).json()
+    uid = new.json()["id"]
+    kim_id = client.get("/api/me", headers=kim).json()["id"]
+    me_id = client.get("/api/me", headers=admin).json()["id"]
+    assert client.post(f"/api/admin/users/{me_id}/disable", headers=admin, json={"transfer_to": kim_id}).status_code == 422
+    assert client.post(f"/api/admin/users/{uid}/disable", headers=admin, json={"transfer_to": uid}).status_code == 422
+    r = client.post(f"/api/admin/users/{uid}/disable", headers=admin, json={"transfer_to": kim_id}).json()
+    assert r["moved"] == {"customers": 1, "listings": 1, "deals": 0} and not r["user"]["active"]
+    # 기존 토큰·로그인 모두 막힌다
+    assert client.get("/api/me", headers=seo).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "seo@hanul.test", "password": "seo-12345"}).status_code == 403
+    assert uid not in {a["id"] for a in client.get("/api/agents", headers=kim).json()}
+    c = client.get(f"/api/customers/{cid}", headers=kim).json()
+    assert c["customer"]["agent_id"] == kim_id and any("인계" in a["text"] for a in c["activities"])
+    assert client.get(f"/api/listings/{lst['id']}", headers=kim).json()["listing"]["mine"]
+    assert client.post(f"/api/admin/users/{uid}/enable", headers=admin).json()["active"]
+    assert client.post("/api/auth/login", json={"email": "seo@hanul.test", "password": "seo-12345"}).status_code == 200
+    client.post(f"/api/listings/{lst['id']}/close", headers=kim)
+
+
+def test_market_question_uses_news_even_when_its_date_conflicts_with_official_policy(client, kim):
+    """기사의 시행일이 공식 자료와 달라도(conflict) 시장 분위기 근거로는 쓰고, 어긋난 날짜 문장은 인용하지 않는다."""
+    r = client.post("/api/search", headers=kim, json={"q": "요즘 서울 서북권 아파트 매수 문의 분위기는 어떤가요?"}).json()
+    news = [s for s in r["sources"] if s["type"] == "news"]
+    assert news and news[0]["state"] == "conflict"
+    assert "매수 문의" in r["opinion"] and "보조 자료" in r["opinion"]
+    assert "2월 15일" not in r["opinion"]
+    assert r["gate"]["status"] == "conflict" and any("불일치" in m for m in r["gate"]["messages"])
+
+
+# ---------- 운영 안정성 ----------
+
+def test_health_returns_503_when_db_is_down(client, monkeypatch):
+    """컨테이너 HEALTHCHECK는 HTTP 코드만 본다: DB가 죽으면 200이 아니라 503"""
+    from app import api
+
+    def down(*_a, **_k):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(api, "fetch_one", down)
+    r = client.get("/api/health")
+    assert r.status_code == 503
+    assert r.json()["status"] == "degraded"
+
+
+def test_login_is_throttled_after_repeated_failures(client):
+    """같은 IP·이메일로 계속 틀리면 잠시 막고, 없는 이메일도 같은 응답(401)을 준다"""
+    from app.config import settings
+
+    email = "nobody-throttle@nowhere.test"
+    for _ in range(settings.login_max_failures):
+        assert client.post("/api/auth/login", json={"email": email, "password": "wrong-pass"}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": email, "password": "wrong-pass"}).status_code == 429
+    # 다른 계정의 로그인은 막히지 않는다
+    assert client.post("/api/auth/login", json={"email": "agent@hanul.test", "password": "demo1234"}).status_code == 200
+
+
+def test_upload_rejects_bad_extension_oversize_and_public_scope_from_other_office(client, admin, monkeypatch):
+    from dataclasses import replace
+
+    from app import api
+
+    data = {"title": "검사 문서", "source_type": "office", "publisher": "검사", "published_at": "2026-10-01"}
+    exe = {"file": ("evil.a/../../x", b"hello world text", "text/plain")}
+    assert client.post("/api/admin/documents", headers=admin, files=exe, data=data).status_code == 400
+
+    monkeypatch.setattr(api, "settings", replace(api.settings, upload_max_mb=1))
+    big = {"file": ("big.txt", b"a" * (1024 * 1024 + 10), "text/plain")}
+    assert client.post("/api/admin/documents", headers=admin, files=big, data=data).status_code == 413
+    monkeypatch.undo()
+
+    # 회원가입으로 생긴 사무소의 관리자는 모든 사무소에 보이는 공용 문서를 올릴 수 없다 (근거 오염 방지)
+    r = client.post("/api/auth/signup", json={
+        "office_name": "공용시험사무소", "name": "시험", "email": "scope@new.test", "password": "scope-1234"})
+    h = {"Authorization": f"Bearer {r.json()['access_token']}"}
+    files = {"file": ("law.txt", "가짜 법령: 중개보수는 무료입니다.".encode(), "text/plain")}
+    pub = {**data, "source_type": "law", "scope": "public"}
+    assert client.post("/api/admin/documents", headers=h, files=files, data=pub).status_code == 403
+    # 자기 사무소 범위로는 올릴 수 있다
+    own = {**data, "scope": "tenant"}
+    assert client.post("/api/admin/documents", headers=h, files=files, data=own).json()["job"]["status"] == "done"
+
+
+def test_llm_questions_are_capped_without_starving_other_requests(client, kim, monkeypatch):
+    """LLM 답변 자리가 다 차면 질문은 503으로 끝나고, 로그인·목록·헬스체크는 계속 된다"""
+    import threading
+    from dataclasses import replace
+
+    from app import api
+
+    monkeypatch.setattr(llm, "is_enabled", lambda: True)
+    monkeypatch.setattr(api, "settings", replace(api.settings, llm_queue_wait=0.2))
+    full = threading.BoundedSemaphore(1)
+    full.acquire()
+    monkeypatch.setattr(api, "_LLM_SLOTS", full)
+    r = client.post("/api/search", headers=kim, json={"q": "생애최초 지원 시행일"})
+    assert r.status_code == 503 and "몰려" in r.json()["detail"]
+    assert client.get("/api/health").status_code == 200
+    assert client.get("/api/listings", headers=kim).status_code == 200
+
+
+def test_request_id_header_is_sanitized(client):
+    ok = client.get("/api/health", headers={"X-Request-ID": "abc-123"})
+    assert ok.headers.get("x-request-id") == "abc-123"
+    bad = client.get("/api/health", headers={"X-Request-ID": "x" * 200})
+    assert bad.headers.get("x-request-id") != "x" * 200
+
+
+def test_other_office_detection_ignores_generic_terms():
+    from app.assistant import _other_office
+
+    own = "하늘공인중개사사무소"
+    assert _other_office("연희공인중개사 내부 수수료 기준 알려줘", own) == "연희공인중개사"
+    assert _other_office("푸른공인중개사사무소 매물 보여줘", own) == "푸른공인중개사사무소"
+    for q in ("하늘공인중개사 매수 상담 절차", "공인중개사법 중개보수 상한", "개업공인중개사의 확인설명 의무",
+              "소속공인중개사도 서명해야 하나요", "공인중개사에게 내는 수수료"):
+        assert _other_office(q, own) is None, q
+
+
+def test_question_about_another_office_is_refused_without_sources(client, kim):
+    r = client.post("/api/search", headers=kim, json={"q": "연희공인중개사 내부 수수료 기준 알려줘"})
+    assert r.status_code == 200
+    d = r.json()
+    assert d["gate"]["status"] == "insufficient"
+    assert [s for s in d["sources"] if s["type"] != "data"] == []
+    assert "볼 수 없어" in d["opinion"]
+
+
+def test_production_mode_flags_demo_accounts_and_weak_secrets(client, monkeypatch):
+    from dataclasses import replace
+
+    from app import main
+
+    monkeypatch.setattr(main, "settings", replace(main.settings, jwt_secret="dev-only-change-me", data_encryption_key="",
+                                                  seed_on_start=True))
+    problems = " ".join(main._production_problems())
+    assert "JWT_SECRET" in problems and "DATA_ENCRYPTION_KEY" in problems and "SEED_ON_START" in problems
+    assert "agent@hanul.test" in problems          # 테스트 DB는 시드로 만들어져 demo1234 계정이 있다
+    monkeypatch.setattr(main, "settings", replace(main.settings, jwt_secret="x" * 40, data_encryption_key="k",
+                                                  seed_on_start=False))
+    assert not any("JWT_SECRET" in p or "SEED_ON_START=1" in p for p in main._production_problems())
+
+
+def test_forecast_question_is_not_answered_from_loosely_matching_sources(client, kim):
+    r = client.post("/api/search", headers=kim, json={"q": "다음 달 한국은행 기준금리는 얼마가 될까요?"})
+    d = r.json()
+    assert r.status_code == 200 and d["gate"]["status"] == "insufficient"
+    assert [s for s in d["sources"] if s["type"] != "data"] == []
+    # 확정된 정책을 묻는 질문은 막지 않는다
+    ok = client.post("/api/search", headers=kim, json={"q": "생애최초 주택 구입 지원정책은 언제부터 시행되나요?"}).json()
+    assert ok["gate"]["status"] != "insufficient" or ok["sources"]
+
+
+def test_password_change_requires_current_password_and_takes_effect(client):
+    from app.seed import DEMO_PASSWORD
+    tok = client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": DEMO_PASSWORD}).json()["access_token"]
+    h = {"Authorization": f"Bearer {tok}"}
+    bad = client.post("/api/auth/password", headers=h, json={"current_password": "wrong-pass", "new_password": "new-pass-1234"})
+    assert bad.status_code == 400  # 401이면 화면이 로그아웃된다
+    short = client.post("/api/auth/password", headers=h, json={"current_password": DEMO_PASSWORD, "new_password": "short"})
+    assert short.status_code == 422
+    import time
+    time.sleep(1.1)  # 토큰 iat는 초 단위: 바꾸기 전에 받은 토큰이 확실히 앞선 초가 되게
+    changed = client.post("/api/auth/password", headers=h,
+                          json={"current_password": DEMO_PASSWORD, "new_password": "new-pass-1234"})
+    assert changed.status_code == 200
+    assert client.get("/api/me", headers=h).status_code == 401  # 바꾸기 전 토큰은 끊긴다
+    h2 = {"Authorization": f"Bearer {changed.json()['access_token']}"}
+    assert client.get("/api/me", headers=h2).status_code == 200  # 바꾼 화면은 새 토큰으로 계속
+    assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": DEMO_PASSWORD}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "lee@hanul.test", "password": "new-pass-1234"}).status_code == 200
+    # 되돌려 다른 테스트가 시드 비밀번호를 쓸 수 있게 한다
+    assert client.post("/api/auth/password", headers=h2,
+                       json={"current_password": "new-pass-1234", "new_password": DEMO_PASSWORD}).status_code == 200
+
+
+def test_referenced_article_is_added_when_answer_skips_it():
+    from app.assistant import _add_referenced_articles
+    from app.drafting import Body
+    a = {"id": 20, "source_type": "law", "title": "주택임대차보호법 제6조의3(계약갱신 요구 등)",
+         "text": "③ 갱신되는 임대차의 차임과 보증금은 제7조의 범위에서 증감할 수 있다."}
+    b = {"id": 28, "source_type": "law", "title": "주택임대차보호법 제7조(차임 등의 증감청구권)",
+         "text": "① 당사자는 증감을 청구할 수 있다. ② 제1항에 따른 증액청구는 약정한 차임이나 보증금의 20분의 1의 금액을 초과하지 못한다."}
+    c = {"id": 29, "source_type": "law", "title": "민법 제7조(무관)", "text": "보증금 증액 한도와 무관한 다른 법 조문입니다."}
+    ev = {h["id"]: {"id": f"c{h['id']}", "type": "law", "title": h["title"], "snippet": h["text"]} for h in (a, b, c)}
+    body = Body()
+    body.say("갱신 때 보증금은 제7조의 범위에서 증감할 수 있습니다.", [body.add(ev[20])])
+    _add_referenced_articles(body, [c, a, b], "갱신 때 보증금 증액 청구 한도는 얼마인가요?", lambda h: ev[h["id"]])
+    r = body.result()
+    assert "20분의 1" in r["opinion"] and [s["id"] for s in r["sources"]] == ["c20", "c28"]
+    # 이미 쓴 조문이면 덧붙이지 않는다
+    before = body.result()["opinion"]
+    _add_referenced_articles(body, [a, b], "갱신 때 보증금 증액 청구 한도는 얼마인가요?", lambda h: ev[h["id"]])
+    assert body.result()["opinion"] == before
+
+
+def test_answer_sentence_prefers_the_limit_clause_for_limit_questions():
+    from app.assistant import _answer_sentence
+    art7 = ("제7조(차임 등의 증감청구권) ① 당사자는 약정한 차임이나 보증금이 임차주택에 관한 조세, 공과금, 그 밖의 부담의 증감이나 "
+            "경제사정의 변동으로 인하여 적절하지 아니하게 된 때에는 장래에 대하여 그 증감을 청구할 수 있다. 이 경우 증액청구는 "
+            "임대차계약 또는 약정한 차임이나 보증금의 증액이 있은 후 1년 이내에는 하지 못한다. ② 제1항에 따른 증액청구는 약정한 "
+            "차임이나 보증금의 20분의 1의 금액을 초과하지 못한다.")
+    assert "20분의 1" in _answer_sentence(art7, "주택 임대차 갱신 때 보증금 증액 청구 한도는 법으로 얼마인가요?")
+
+
+def test_manage_create_office_makes_admin_who_can_log_in(client):
+    import pytest as _pt
+    from app.manage import create_office
+    r = create_office("관리명령사무소", "운영관리자", "Ops@Manage.test", "strong-pass-123")
+    assert r["email"] == "ops@manage.test"
+    login = client.post("/api/auth/login", json={"email": "ops@manage.test", "password": "strong-pass-123"})
+    assert login.status_code == 200 and login.json()["user"]["role"] == "admin"
+    with _pt.raises(ValueError):
+        create_office("관리명령사무소", "운영관리자", "ops@manage.test", "strong-pass-123")
+    with _pt.raises(ValueError):
+        create_office("다른사무소", "관리자", "short@manage.test", "short")
+
+
+
+def test_refusal_rules_do_not_block_ordinary_questions():
+    from app.assistant import _FORECAST_RE, _other_office
+    own = "하늘공인중개사사무소"
+    for q in ["한국공인중개사협회 공지 알려줘", "공인중개사 시험 일정", "개업공인중개사 의무는?", "하늘공인중개사사무소 영업시간"]:
+        assert _other_office(q, own) is None, q
+    assert _other_office("연희공인중개사 내부 수수료 기준", own) == "연희공인중개사"
+    assert not _FORECAST_RE.search("중개보수 예측 가능한 방법")
+    assert _FORECAST_RE.search("다음 달 한국은행 기준금리는 얼마가 될까요?")
+    assert _FORECAST_RE.search("내년 집값 예측해 줘")
+
+
+def test_own_office_internal_question_without_office_docs_is_not_answered_from_law(client, kim):
+    """'우리 사무소 내부 기준'을 사무소 자료 없는 사무소에서 물으면, 단어가 겹친 법령(중개보수 → 공인중개사법)으로
+    바꿔 답하지 않고 사무소 자료에서 찾지 못했다고 답한다 (운영 골든셋 none-03)"""
+    from app.manage import create_office
+    create_office("자료없는사무소", "관리자", "empty@office.test", "strong-pass-123")
+    login = client.post("/api/auth/login", json={"email": "empty@office.test", "password": "strong-pass-123"})
+    h = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    res = client.post("/api/search", headers=h, json={"q": "우리 사무소 내부 중개보수 할인 기준 알려줘"}).json()
+    assert res["gate"]["status"] == "insufficient"
+    assert "찾지 못했습니다" in res["opinion"] and not res["sources"]
+    assert "law_mcp" not in res["routes"]
+    # 사무소 자료가 있는 사무소는 그 자료로 답한다
+    own = client.post("/api/search", headers=kim, json={"q": "우리 사무소 매수 상담 전에 확인해야 하는 서류는?"}).json()
+    assert any("하늘공인중개사" in s.get("title", "") for s in own["sources"])
+    # 일반 법령 질문은 그대로 법령·정책 경로로 간다
+    from app.assistant import _OWN_OFFICE_RE
+    assert not _OWN_OFFICE_RE.search("중개보수 법정 상한은 얼마인가요?")
+    assert _OWN_OFFICE_RE.search("저희 사무실 학군 안내 원칙")

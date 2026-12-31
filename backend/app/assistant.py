@@ -7,13 +7,16 @@
 3) 문서 근거: rag.search + 근거 게이트(자료 간 불일치·시행 전·근거 부족).
 4) 답변: drafting.Body로 문장마다 출처를 붙인다. LLM이 켜져 있으면 같은 출처 안에서 다시 쓰고 인용을 검증한다.
 """
+import logging
 import re
 import statistics
 from datetime import date, timedelta
 
-from . import drafting, llm, places, rag, structured
+from . import drafting, law_mcp, llm, places, rag, structured
 from .drafting import Body, eok, josa
 from .embedding import embed
+
+log = logging.getLogger("mate.assistant")
 
 SEOUL_GU = ("종로구", "중구", "용산구", "성동구", "광진구", "동대문구", "중랑구", "성북구", "강북구", "도봉구", "노원구",
             "은평구", "서대문구", "마포구", "양천구", "강서구", "구로구", "금천구", "영등포구", "동작구", "관악구", "서초구",
@@ -64,7 +67,15 @@ def parse_query(q: str, known_stations: list[str] = (), known_complexes: list[st
     text = re.sub(r"\s+", " ", q.strip())
     f: dict = {"district": None, "price_min": None, "price_max": None, "area_min": None, "area_max": None,
                "area_note": None, "walk_max": None, "station": None, "complex": None, "place": None,
-               "first_home": False, "wants": []}
+               "first_home": False, "wants": [], "deal": None, "rent_max": None}
+
+    # 거래 종류: 월세 > 전세 > 매매. 전세·월세면 아래 금액 조건은 보증금에 적용한다
+    if "월세" in text or re.search(r"월\s*\d{1,4}\s*만", text):
+        f["deal"] = "monthly"
+    elif "전세" in text:
+        f["deal"] = "jeonse"
+    elif any(w in text for w in ("매매", "매수", "구입", "사려", "살 집")):
+        f["deal"] = "sale"
 
     for gu in sorted(SEOUL_GU, key=len, reverse=True):
         short = gu[:-1]
@@ -84,6 +95,11 @@ def parse_query(q: str, known_stations: list[str] = (), known_complexes: list[st
                 f["price_min"] = _amount(m)
             elif f["price_max"] is None:
                 f["price_max"] = _amount(m)
+    # 월세 보증금은 '보증금 5000만'처럼 억 없이 말하는 경우가 많다. 월세는 '월 60만'·'월세 60만'
+    if f["price_max"] is None and (m := re.search(r"보증금\s*(\d{2,5})\s*만", text)):
+        f["price_max"] = int(m.group(1))
+    if f["deal"] == "monthly" and (m := re.search(r"월(?:세)?\s*(\d{1,4})\s*만", text)):
+        f["rent_max"] = int(m.group(1))
 
     # 면적: 전용 ㎡ 또는 공급 평형
     if m := re.search(_N + r"\s*(?:㎡|m2|m²|제곱미터|평방미터)", text):
@@ -138,14 +154,19 @@ def chips(f: dict) -> list[dict]:
         out.append({"key": "district", "label": f["district"]})
     if f["place"]:
         out.append({"key": "place", "label": f"{f['place']['name']} 반경 {f['place']['radius_m'] / 1000:g}km"})
+    if f.get("deal"):
+        out.append({"key": "deal", "label": drafting.DEAL_LABEL[f["deal"]]})
+    pre = "보증금 " if f.get("deal") in ("jeonse", "monthly") else ""
     if f["price_min"] and f["price_max"]:
         label = (f"{eok(f['price_min'])}대" if f["price_max"] - f["price_min"] == 9999
                  else f"{eok(f['price_min'])}~{eok(f['price_max'])}")
-        out.append({"key": "price", "label": label})
+        out.append({"key": "price", "label": pre + label})
     elif f["price_max"]:
-        out.append({"key": "price", "label": f"{eok(f['price_max'])} 이하"})
+        out.append({"key": "price", "label": f"{pre}{drafting.won(f['price_max'])} 이하"})
     elif f["price_min"]:
-        out.append({"key": "price", "label": f"{eok(f['price_min'])} 이상"})
+        out.append({"key": "price", "label": f"{pre}{drafting.won(f['price_min'])} 이상"})
+    if f.get("rent_max"):
+        out.append({"key": "rent", "label": f"월세 {f['rent_max']}만 원 이하"})
     if f["area_note"]:
         out.append({"key": "area", "label": f["area_note"]})
     if f["walk_max"]:
@@ -169,6 +190,10 @@ def drop(f: dict, keys: list[str]) -> dict:
             f["area_min"] = f["area_max"] = f["area_note"] = None
         elif k == "walk":
             f["walk_max"] = None
+        elif k == "deal":
+            f["deal"] = None
+        elif k == "rent":
+            f["rent_max"] = None
         elif k == "first_home":
             f["first_home"] = False
         elif k.startswith("want:"):
@@ -190,8 +215,9 @@ def normalize_region(region: str | None) -> str | None:
 
 
 def has_conditions(f: dict) -> bool:
-    return any(f[k] for k in ("district", "place", "price_min", "price_max", "area_min", "area_max", "walk_max",
-                              "station", "complex"))
+    # 거래 종류만으로는 매물을 찾는 질문으로 보지 않는다 ('전세 시세 어때?'). 매물을 찾을 때는 거래 종류로 거른다 (_unmet)
+    return any(f.get(k) for k in ("district", "place", "price_min", "price_max", "area_min", "area_max", "walk_max",
+                                  "station", "complex", "rent_max"))
 
 
 # ---------- 매물 찾기 ----------
@@ -205,10 +231,21 @@ def _unmet(l: dict, f: dict) -> list[str]:
     out = []
     if f["district"] and l["district"] != f["district"]:
         out.append(f"지역 {l['district']}")
-    if f["price_max"] and l["price"] > f["price_max"]:
-        out.append(f"가격 {eok(l['price'])} (기준 {eok(f['price_max'])} 이하)")
-    if f["price_min"] and l["price"] < f["price_min"]:
-        out.append(f"가격 {eok(l['price'])} (기준 {eok(f['price_min'])} 이상)")
+    mode = f.get("deal")
+    if mode and mode not in drafting.offers(l):
+        out.append(f"{drafting.DEAL_LABEL[mode]} 매물 아님 ({drafting.price_text(l)})")
+    else:
+        m = mode or "sale"
+        amt, lab = drafting.amount(l, m), ("가격" if m == "sale" else "보증금")
+        if (f["price_max"] or f["price_min"]) and amt is None:
+            out.append(f"매매가 없음 ({drafting.price_text(l)})")
+        else:
+            if f["price_max"] and amt > f["price_max"]:
+                out.append(f"{lab} {drafting.won(amt)} (기준 {drafting.won(f['price_max'])} 이하)")
+            if f["price_min"] and amt < f["price_min"]:
+                out.append(f"{lab} {drafting.won(amt)} (기준 {drafting.won(f['price_min'])} 이상)")
+        if m == "monthly" and f.get("rent_max") and l["monthly_rent"] > f["rent_max"]:
+            out.append(f"월세 {l['monthly_rent']}만 원 (기준 {f['rent_max']}만 원 이하)")
     if f["area_min"] and l["area_m2"] < f["area_min"]:
         out.append(f"전용 {l['area_m2']:g}㎡ (기준 {f['area_min']:g}㎡ 이상)")
     if f["area_max"] and l["area_m2"] > f["area_max"]:
@@ -234,6 +271,7 @@ def _near_miss(l: dict, f: dict) -> bool:
     g["area_min"] = f["area_min"] * 0.9 if f["area_min"] else None
     g["area_max"] = f["area_max"] * 1.1 if f["area_max"] else None
     g["walk_max"] = f["walk_max"] + 5 if f["walk_max"] else None
+    g["rent_max"] = f["rent_max"] * 1.1 if f.get("rent_max") else None
     g["place"] = {**f["place"], "radius_m": f["place"]["radius_m"] * 1.5} if f.get("place") else None
     return not _unmet(l, g)
 
@@ -288,7 +326,7 @@ def _want_match(want: str, l: dict, notes: list[dict], docs: list[dict]) -> dict
     if want == "가격 조정":
         h = l.get("price_history") or []
         if len(h) > 1 and h[-1]["price"] < h[0]["price"]:
-            a, b = eok(h[0]["price"]), eok(h[-1]["price"])
+            a, b = drafting.won(h[0]["price"]), drafting.won(h[-1]["price"])
             return {"text": f"{a}→{b} 조정", "say": f"가격이 {a}에서 {josa(b, '으로')} 조정되었습니다.", "source": "listing"}
         return None
     for n in notes:
@@ -318,7 +356,7 @@ def find_listings(conn, user, f: dict, query: str, as_of: date, *, browse: bool 
         pool = [l for l in all_ls if _near_miss(l, f)]
         relaxed = bool(pool)
     if f["first_home"] and not f["price_max"]:
-        pool = [l for l in pool if l["price"] <= drafting.FIRST_HOME_PRICE_LIMIT]
+        pool = [l for l in pool if l.get("price") is not None and l["price"] <= drafting.FIRST_HOME_PRICE_LIMIT]
 
     notes = listing_notes(conn, [l["id"] for l in pool])
     docs = _docs_about(conn, user.tenant_id, sorted({l["complex_name"] for l in pool}), as_of) if f["wants"] else []
@@ -336,7 +374,7 @@ def find_listings(conn, user, f: dict, query: str, as_of: date, *, browse: bool 
         out = [l for l in out if l["matched"]]  # 바라는 점만 말했으면 그 점이 확인되는 매물만 (없으면 빈 목록)
     if open_query:  # 조건도 바라는 점도 없으면 질문과 글자가 꽤 겹치는 매물만 (단지 이름·메모로 찾는 경우)
         out = [l for l in out if l["score"] >= 0.25]
-    out.sort(key=lambda l: (-l["score"], l["price"]))
+    out.sort(key=lambda l: (-l["score"], drafting.primary_amount(l) or 0))
     return out[:12], relaxed
 
 
@@ -383,8 +421,11 @@ def _merge_customer(f: dict, customer: dict | None, listing_intent: bool) -> dic
     f["first_home"] = f["first_home"] or bool(customer.get("first_home"))
     if listing_intent:
         f["district"] = f["district"] or customer.get("district")
+        f["deal"] = f.get("deal") or drafting.customer_mode(customer.get("deal_type"))
         if not f["price_max"] and not f["price_min"]:
             f["price_max"] = customer.get("budget_max")
+        if f["deal"] == "monthly" and not f.get("rent_max"):
+            f["rent_max"] = customer.get("monthly_rent_max")
         if not f["area_min"] and not f["area_max"] and customer.get("area_min"):
             f["area_min"] = float(customer["area_min"])
             f["area_note"] = f"전용 {f['area_min']:g}㎡ 이상"
@@ -452,6 +493,145 @@ def _office_summary(conn, tenant_id: int) -> str:
     return ", ".join(f"{r['district']} {r['n']}건" for r in rows) or "아직 없음"
 
 
+def _conflict_values(gate: dict, hit: dict) -> list[str]:
+    """근거 게이트가 이 자료에서 공식 자료와 다르다고 본 값(예: 시행일 2027-02-15)과 본문에 쓰일 법한 표기."""
+    out = []
+    for f in gate["findings"]:
+        if f["kind"] == "conflict" and f"c{hit['id']}" in f["citations"][1:]:
+            v = str(f["other_value"])
+            out.append(v)
+            if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", v):
+                out.append(f"{int(m[2])}월 {int(m[3])}일")
+    return out
+
+
+def _best_sentence(text: str, q: str, *, avoid: list[str] = ()) -> str | None:
+    """자료에서 질문과 글자 두 개씩 가장 많이 겹치는 문장. 어긋난 값이 든 문장·제목·괄호 주석은 고르지 않는다."""
+    grams = lambda s: {s[i:i + 2] for i in range(len(s) - 1)}  # noqa: E731
+    qg = grams(re.sub(r"\s+", "", q))
+    best, best_score = None, 1
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        for s in re.split(r"(?<=[.다요])\s+", line.strip()):
+            if not s or s.startswith("(") or any(a in s for a in avoid):
+                continue
+            score = len(qg & grams(re.sub(r"\s+", "", s)))
+            if score > best_score:
+                best, best_score = s, score
+    return best
+
+
+_ART_RE = re.compile(r"제(\d+)조(?:의(\d+))?")
+
+
+def _article_key(title: str) -> tuple[str, str] | None:
+    """'주택임대차보호법 제7조(차임 등의 증감청구권)' → ('주택임대차보호법', '7'), 제6조의3 → ('…', '6의3')"""
+    m = re.match(r"(.+?) 제(\d+)조(?:의(\d+))?\(", title or "")
+    return (m.group(1), m.group(2) + (f"의{m.group(3)}" if m.group(3) else "")) if m else None
+
+
+_ASKS_LIMIT = re.compile(r"한도|상한|최대|최고|얼마|몇 ?%|몇 ?퍼센트")
+_STATES_LIMIT = re.compile(r"초과하지 못|넘지 못|분의 ?\d|\d ?퍼센트|\d ?%")
+
+
+def _answer_sentence(text: str, q: str) -> str | None:
+    """조문에서 질문에 답하는 문장. 한도·금액을 물으면 상한을 정한 문장('20분의 1의 금액을 초과하지 못한다')을 먼저 고른다"""
+    grams = lambda s: {s[i:i + 2] for i in range(len(s) - 1)}  # noqa: E731
+    qg = grams(re.sub(r"\s+", "", q))
+    limit_q = bool(_ASKS_LIMIT.search(q))
+    best, best_score = None, 1
+    for s in re.split(r"(?<=[.다요])\s+|\s(?=[②-⑳])", re.sub(r"\s+", " ", text)):
+        s = s.strip()
+        if not s or s.startswith("("):
+            continue
+        score = len(qg & grams(re.sub(r"\s+", "", s))) + (8 if limit_q and _STATES_LIMIT.search(s) else 0)
+        if score > best_score:
+            best, best_score = s, score
+    return best
+
+
+def _add_referenced_articles(body, hits: list[dict], q: str, ev_of) -> None:
+    """답변이 인용한 조문이 같은 법의 다른 조문('제7조의 범위에서')에 기대고 그 조문을 근거로 찾아 두었는데
+    답변이 그 조문을 쓰지 않았으면, 질문과 가장 맞닿은 문장을 그대로 덧붙인다.
+    한도·기한 같은 핵심 수치가 가리키는 조문에만 있을 때 LLM이 '제7조에 따라'로 넘겨 버리는 것을 막는다."""
+    used = body.result()["sources"]
+    used_ids = {e["id"] for e in used}
+    targets: set[tuple[str, str]] = set()
+    for e in used:
+        if e.get("type") != "law" or not (k := _article_key(e.get("title", ""))):
+            continue
+        for n, sub in _ART_RE.findall(e.get("snippet", "")):
+            ref = (k[0], n + (f"의{sub}" if sub else ""))
+            if ref != k:
+                targets.add(ref)
+    added = 0
+    for h in hits:
+        if added >= 1 or h.get("source_type") != "law":
+            continue
+        ev = ev_of(h)
+        if ev["id"] in used_ids or _article_key(ev.get("title", "")) not in targets:
+            continue
+        if sentence := _answer_sentence(h["text"], q):
+            body.say(f"{ev['title'].split('(')[0]}: {sentence.rstrip()}", [body.add(ev)])
+            added += 1
+
+
+_OFFICE_RE = re.compile(r"([가-힣A-Za-z0-9]{2,15})(?:공인중개사사무소|공인중개사무소|공인중개사)(?!법|협회|시험|자격)")
+# 미래 수치를 맞혀 달라는 질문 ('기준금리는 얼마가 될까요', '집값 오를까요'). '한강 전망' 같은 말과 겹치지 않게 좁게 잡는다
+_FORECAST_RE = re.compile(r"오를까|내릴까|떨어질까|오를지|내릴지|얼마가 될까|얼마나 (?:오를|내릴|떨어질)|예측해|예측하면|예측치|전망치")
+_GENERIC_OFFICE = {"한국", "대한", "서울시", "개업", "소속", "일반", "법인", "외국인", "중개", "부동산", "우리", "저희", "담당", "전문"}
+# 우리 사무소의 내부 기준·원칙을 묻는 질문. 답은 사무소 자료에만 있으므로 법령·정책으로 바꿔 답하지 않는다
+_OWN_OFFICE_RE = re.compile(r"(?:우리|저희)\s*(?:중개)?(?:사무소|사무실|회사)|사무소\s*(?:내부|자체)|내부\s*(?:기준|규정|방침|원칙|지침|정책)")
+
+
+def _other_office(q: str, tenant_name: str) -> str | None:
+    """질문이 우리 사무소가 아닌 다른 중개사무소를 이름으로 가리키면 그 이름. 그 사무소의 내부 자료는 볼 수 없다
+    ('공인중개사법', '개업공인중개사' 같은 일반 용어는 사무소 이름으로 보지 않는다)"""
+    own = tenant_name or ""
+    for m in _OFFICE_RE.finditer(q):
+        name = m.group(1)
+        if name in _GENERIC_OFFICE or name.endswith(("개업", "소속")) or name in own:
+            continue
+        return m.group(0)
+    return None
+
+
+def _recent_types(q: str) -> list[str]:
+    # 지역·개별 법률·구체적인 조건이 있으면 기존 관련도 검색을 사용한다.
+    words = re.sub(r"[\s,.?!·/]+", "", q)
+    if not re.search(r"최신|최근|새로|수집", words):
+        return []
+    if not re.fullmatch(r"(?:최신|최근|새로|수집된|수집한|수집|자동|공용|자료실|자료|부동산|주택|관련|"
+                        r"뉴스|기사|정책|법령|법률|브리핑|목록|요약|정리|알려|보여|해|줘|주세요|"
+                        r"와|과|및|이랑|랑|을|를|좀|한|된)+", words):
+        return []
+    kinds = [kind for kind, labels in (("news", ("뉴스", "기사")), ("policy", ("정책", "브리핑")),
+                                      ("law", ("법령", "법률"))) if any(label in words for label in labels)]
+    return kinds or (["news", "policy", "law"] if "자료" in words else [])
+
+
+def _recent_answer(conn, q, cfg, kinds, as_of):
+    allowed = [k for k in kinds if k in cfg["source_types"]]
+    hits = rag.recent_public(conn, allowed, as_of)
+    gate = rag.evidence_gate(hits, as_of=as_of, policy_question=False)
+    body = Body()
+    for h in hits:
+        ev = gate["evidence"][f"c{h['id']}"]
+        body.say(f"{h['published_at']} · {ev['type_label']} · {h['title']} — "
+                 + drafting._lead(h["text"], 100), [body.add(ev)])
+    for kind in kinds:
+        if kind not in allowed:
+            body.say(f"{rag.TYPE_LABEL[kind]} 자료는 현재 답변 설정에서 제외되어 있습니다.", [])
+        elif not any(h["source_type"] == kind for h in hits):
+            body.say(f"자료실에 검색 가능한 공용 {rag.TYPE_LABEL[kind]} 자료가 없습니다.", [])
+    drafting.apply_gate(body, gate)
+    return {**body.result(), "listings": [], "routes": ["document"], "related": list(gate["evidence"].values()),
+            "gate": {"status": gate["status"], "messages": gate["messages"]},
+            "generator": "template", "title": "최근 공용 자료", "query": q, "understood": [],
+            "relaxed": False, "listing_intent": False, "stale_count": 0, "place": None}
+
+
 def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: str | None = None,
            dropped: list[str] | None = None, settings: dict | None = None) -> dict:
     cfg = {**DEFAULT_SETTINGS, **(settings or {})}
@@ -459,18 +639,44 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     q = (query or "").strip()
     if not q:
         raise drafting.DomainError("질문을 적어 주세요.")
+    other = None if quote_id else _other_office(q, getattr(user, "tenant_name", ""))
+    forecast = not quote_id and bool(_FORECAST_RE.search(q))
+    # 다른 사무소의 내부 자료, 앞으로의 금리·가격 같은 미래 수치는 근거 자료로 답할 수 없다:
+    # 단어만 겹친 우리 자료·법령으로 답을 지어내지 않는다
+    if other or forecast:
+        body = Body()
+        if other:
+            body.say(f"{other}의 내부 자료는 우리 사무소에서 볼 수 없어 답을 찾지 못했습니다. "
+                     "중개메이트는 우리 사무소 자료와 공개된 법령·정책·기사만 근거로 씁니다.", [])
+            why = "다른 사무소의 내부 자료는 근거로 쓸 수 없습니다."
+        else:
+            body.say("앞으로의 금리·가격 같은 미래 수치는 근거 자료로 확인할 수 없어 답을 찾지 못했습니다. "
+                     "지금 공시된 금리나 실거래가, 시행이 확정된 정책을 물어보시면 자료로 안내해 드립니다.", [])
+            why = "미래 수치는 예측하지 않습니다."
+        return {**body.result(), "listings": [],
+                "gate": {"status": "insufficient", "messages": [why]},
+                "generator": "template", "title": "문의 답변", "query": q, "understood": [], "relaxed": False,
+                "related": [], "listing_intent": False, "routes": [], "stale_count": 0, "place": None}
+    if not quote_id and (kinds := _recent_types(q)):
+        return _recent_answer(conn, q, cfg, kinds, as_of)
     names = conn.execute("SELECT DISTINCT station, complex_name FROM listings WHERE tenant_id = %s AND status = 'active'",
                          (user.tenant_id,)).fetchall()
-    f = parse_query(q, [r["station"] for r in names if r["station"]], [r["complex_name"] for r in names])
+    f = parse_query(q, [r["station"] for r in names if r["station"]], [r["complex_name"] for r in names if r["complex_name"]])
     listing_intent = has_conditions(f) or bool(f["wants"]) or any(w in q for w in LISTING_WORDS)
     f = drop(_merge_customer(f, customer, listing_intent), dropped or [])
     policy_q = rag.is_policy_question(q) or f["first_home"]
+    # '우리 사무소 내부 기준' 같은 질문은 사무소 자료에서만 찾는다. 단어가 겹친 법령(예: 중개보수 → 공인중개사법)으로
+    # 바꿔 답하면 사무소 기준인 것처럼 읽힌다. 매물 찾기('우리 사무소 매물')는 그대로 매물 검색으로 간다
+    own_office = not quote_id and not listing_intent and bool(_OWN_OFFICE_RE.search(q))
+    if own_office:
+        cfg = {**cfg, "source_types": [t for t in cfg["source_types"] if t == "office"]}
+        policy_q = False
     market_q = any(w in q for w in MARKET_WORDS)
     want = {k: any(w in q for w in ws) for k, ws in STRUCT_WORDS.items()}
-    # 전세·월세 질문의 금액은 보증금 이야기다. 매매 매물 가격 조건으로 쓰지 않는다
-    rent_budget = want["rent"] and bool(f["price_max"] or f["price_min"])
-    if rent_budget:
-        f = drop(f, ["price"])
+    # 전세·월세 질문의 금액은 보증금 조건이다 (parse_query가 거래 종류를 함께 잡아 _unmet에서 보증금과 비교).
+    # 다만 금액 없이 시세를 묻는 질문('마포한강뷰 전세 시세')은 단지의 전월세 사례를 묻는 것이라 매물을 거래 종류로 거르지 않는다
+    if market_q and f.get("deal") and not (f["price_max"] or f["price_min"] or f.get("rent_max")):
+        f = drop(f, ["deal"])
 
     browse = bool(dropped) or (not has_conditions(f) and not f["wants"] and not policy_q and any(w in q for w in BROWSE_WORDS))
     listings, relaxed = (find_listings(conn, user, f, q, as_of, browse=browse, near_miss=cfg["near_miss"])
@@ -481,9 +687,23 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     doc_q = policy_q or market_q or bool(quote_id) or not listing_intent
     hits = (rag.search(conn, user.tenant_id, q, region=region, as_of=as_of, k=8,
                        source_types=cfg["source_types"]) if doc_q else [])
+    # 법령 조각이 상위 결과를 모두 차지해도 요청한 유형의 자료를 함께 찾는다.
+    requested = "news" if ("기사" in q or "뉴스" in q) else "policy" if "정책" in q else None
+    if requested in cfg["source_types"] and not any(h["source_type"] == requested for h in hits):
+        hits += rag.search(conn, user.tenant_id, q, region=region, as_of=as_of, k=2, source_types=[requested])
     if f["first_home"] and not any("주택가격" in h["text"] for h in hits):
         hits += rag.search(conn, user.tenant_id, "생애최초 주택가격 9억 원 이하 주택 구입 대출 지원",
                            region=region, as_of=as_of, k=6, source_types=cfg["source_types"])
+    # 정책·법령 질문이면 법제처 법령 MCP에서 현행 조문(+ 시행 예정 개정)을 받아 근거에 더한다. 실패하면 빈 목록
+    if policy_q and "law" in cfg["source_types"]:
+        mcp_hits = law_mcp.fetch_hits(conn, q, as_of=as_of)
+        if mcp_hits:
+            hits = mcp_hits + hits
+            routes_extra = ["law_mcp"]
+        else:
+            routes_extra = []
+    else:
+        routes_extra = []
     if quote_id:
         quoted = drafting.get_chunk(conn, user.tenant_id, quote_id)
         if not quoted:
@@ -492,6 +712,14 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     else:
         quoted = None
     hits = [h for h in _dedupe(hits) if h is quoted or h["source_type"] in cfg["source_types"]]  # 명시 인용은 설정 밖 자료도 유지
+    if own_office and not hits:
+        body = Body()
+        body.say("우리 사무소 자료에서 이 내용을 찾지 못했습니다. 사무소 내부 기준은 등록한 사무소 자료로만 안내합니다. "
+                 "관리자가 자료실에 기준 문서를 올리면 그 내용으로 답해 드립니다.", [])
+        return {**body.result(), "listings": [],
+                "gate": {"status": "insufficient", "messages": ["사무소 자료에 근거가 없습니다."]},
+                "generator": "template", "title": "문의 답변", "query": q, "understood": [], "relaxed": False,
+                "related": [], "listing_intent": False, "routes": ["document"], "stale_count": 0, "place": None}
     gate = (rag.evidence_gate(hits, as_of=as_of, policy_question=policy_q) if doc_q
             else {"status": "ok", "messages": [], "evidence": {}, "findings": []})
     ev_of = lambda h: gate["evidence"][f"c{h['id']}"]  # noqa: E731
@@ -503,7 +731,7 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     refs = {l["id"]: drafting.trade_reference(conn, l) for l in listings}
     facts: dict[int, dict] = {}
     routes = (["listing"] if listing_intent else []) + (["trade"] if any(refs[l["id"]] for l in shown) else []) \
-        + (["document"] if doc_q else [])
+        + (["document"] if doc_q else []) + routes_extra
 
     # 1) 매물 (구조화 사실 + 현장 메모 + 단지를 언급한 사무소 자료)
     if listing_intent:
@@ -536,7 +764,8 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
             walk = (f", {l['station']} 도보 {l['station_walk_min']}분" if l.get("station") and l.get("station_walk_min") is not None
                     else f", {l['station']} 인근" if l.get("station") else "")
             gap = f" (차이: {', '.join(l['unmet'])})" if l["unmet"] else ""
-            body.say(f"{l['label']} {josa(l['title'], '은는')} {eok(l['price'])}, 전용 {l['area_m2']:g}㎡{walk}입니다{gap}.", [lid])
+            body.say(f"{l['label']} {josa(l['title'], '은는')} {drafting.price_text(l, f.get('deal'))}, "
+                     f"전용 {l['area_m2']:g}㎡{walk}입니다{gap}.", [lid])
             for m in l["matched"]:
                 body.say(m["say"], [body.add(rag.to_evidence(m["hit"])) if m["source"] == "doc" else lid])
             if refs[l["id"]]:
@@ -545,8 +774,6 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
                          [body.add(drafting.trade_evidence(l, ref))])
             if any(want.values()):
                 _structured_sentences(body, l, facts.setdefault(l["id"], structured.facts(conn, user.tenant_id, l)), want, routes)
-        if rent_budget:
-            body.check("전세·월세 금액은 매매 매물 가격 조건으로 쓰지 않았습니다. 보증금 비교는 위 전월세 사례로 확인")
         for w in f["wants"]:
             if listings and not any(m["want"] == w for l in shown for m in l["matched"]):
                 body.check(f"{josa(chr(39) + w + chr(39), '은는')} 자료에서 확인되지 않았습니다. 방문해서 확인")
@@ -554,14 +781,14 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
     # 2) 정책·법령 (문서 근거 검색 + 근거 게이트)
     if f["first_home"] and shown:
         policy = [h for h in hits if h["source_type"] == "policy" and "주택가격" in h["text"]]
-        ok = [l["label"] for l in shown if l["price"] <= drafting.FIRST_HOME_PRICE_LIMIT]
+        ok = [l["label"] for l in shown if l.get("price") is not None and l["price"] <= drafting.FIRST_HOME_PRICE_LIMIT]
         if policy and ok:
             body.say(f"{'·'.join(ok)} 매물은 주택가격 9억 원 이하라 생애최초 구입 지원의 가격 기준에는 해당합니다.",
                      [body.add(ev_of(policy[0]))])
     if policy_q or quoted or not listing_intent:
         official = sorted([h for h in hits if h["source_type"] != "news" and ev_of(h)["state"] != "conflict"
                            and h is not quoted and not (listing_intent and h["source_type"] == "office")],
-                          key=lambda h: (rag.AUTHORITY[h["source_type"]], -h["score"]))
+                          key=lambda h: (h["source_type"] != requested, rag.AUTHORITY[h["source_type"]], -h["score"]))
         for h in official[:2]:
             body.say(drafting._lead(h["text"]), [body.add(ev_of(h))])
 
@@ -571,11 +798,14 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
         if district and (ref := district_trades(conn, district, as_of)):
             body.say(f"{district} 최근 12개월 신고 실거래는 {ref['count']}건, 중위 {eok(ref['median_price'])}입니다.",
                      [body.add(district_trade_ev(district, ref))])
-        news = [h for h in hits if h["source_type"] == "news" and ev_of(h)["state"] != "conflict"]
+        # 공식 자료와 사실(시행일 등)이 어긋난 기사라도 시장 분위기 근거로는 쓴다. 다만 어긋난 사실 대신 질문과 맞닿은 문장을 인용하고,
+        # 불일치 경고는 근거 게이트가 그대로 붙인다
+        news = [h for h in hits if h["source_type"] == "news"]
         if news:
             n = news[0]
+            quote = _best_sentence(n["text"], q, avoid=_conflict_values(gate, n)) or drafting._lead(n["text"], 90)
             body.say(f"{n['publisher'].split(' (')[0]}({str(n['published_at'])[5:].replace('-', '/')}) 기사는 "
-                     f"'{drafting._lead(n['text'], 90).rstrip('.')}'라고 전했습니다. 시장 분위기를 보여 주는 보조 자료입니다.",
+                     f"'{quote.rstrip('.')}'라고 전했습니다. 시장 분위기를 보여 주는 보조 자료입니다.",
                      [body.add(ev_of(n))])
 
     generator = "template"
@@ -584,18 +814,25 @@ def answer(conn, user, query: str, *, customer: dict | None = None, quote_id: st
             body.add(ev)
         context = (f"기준일 {as_of}. 질문에서 이해한 조건: {' · '.join(c['label'] for c in chips(f)) or '없음'}. "
                    f"찾은 매물 {len(listings)}건{' (조건을 넓혀 찾음)' if relaxed else ''}: "
-                   + "; ".join(f"{l['label']} {l['title']} {eok(l['price'])} {l['area_m2']:g}㎡" for l in shown))
+                   + "; ".join(f"{l['label']} {l['title']} {drafting.price_text(l, f.get('deal'))} {l['area_m2']:g}㎡"
+                               for l in shown))
         if customer:
             context += f". 고객 조건: {drafting.cond_summary(customer)}"
-        drafting.llm_body(body, f"중개사의 질문에 대한 답변 (중개사 1인칭, 존댓말, 사실마다 출처 id): {q}", context)
-        generator = "anthropic"
+        try:  # 질문 검색은 LLM이 실패해도 규칙 기반 답변으로 계속한다 (llm_body는 실패하면 본문을 건드리지 않는다)
+            drafting.llm_body(body, f"중개사의 질문에 대한 답변 (중개사 1인칭, 존댓말, 사실마다 출처 id): {q}", context)
+            generator = llm.provider_name()
+        except llm.LLMUnavailable as e:
+            log.warning("질문 검색 LLM 실패, 규칙 기반 답변으로 대체: %s", e)
+    if policy_q:
+        _add_referenced_articles(body, hits, q, ev_of)
     if not policy_q and not quoted:  # 정책을 묻지 않았으면 답변에 쓴 자료에 걸린 경고만 붙인다
         gate["findings"] = [x for x in gate["findings"] if any(c in body.evidence for c in x["citations"])]
     drafting.apply_gate(body, gate)
     if not body.opinion:
         body.say("질문과 관련된 매물이나 자료를 찾지 못했습니다.", [])
 
-    cond = {"budget_max": f["price_max"], "area_min": f["area_min"], "district": f["district"], "station_walk_max": f["walk_max"]}
+    cond = {"budget_max": f["price_max"], "area_min": f["area_min"], "district": f["district"], "station_walk_max": f["walk_max"],
+            "deal_type": drafting.DEAL_LABEL[f["deal"]] if f.get("deal") else None, "monthly_rent_max": f.get("rent_max")}
     snapshot = [{**{k: v for k, v in l.items() if k != "score"}, "checks": drafting.condition_checks(l, cond),
                  "trade_reference": refs[l["id"]], "matched": [{"want": m["want"], "text": m["text"]} for m in l["matched"]],
                  "public": structured.public_summary(facts[l["id"]]) if l["id"] in facts else {}}

@@ -3,9 +3,12 @@ import logging
 from datetime import date
 
 from . import public_sources as ps
-from . import rag
+from . import rag, seed_seoul, vault
 from .db import tx
 from .security import hash_password
+
+# 시연 계정 공용 비밀번호 (README에 공개됨). 운영 모드는 이 비밀번호가 남은 계정이 있으면 시작하지 않는다 (main.py)
+DEMO_PASSWORD = "demo1234"
 
 log = logging.getLogger("mate.seed")
 
@@ -33,6 +36,29 @@ LISTINGS_T1 = [
     ("J", "용강리버뷰 59", "용강리버뷰", 83000, 59.9, "20/25층", "마포역", 6, 4, 37.5385, 126.9420, "kim", []),
     ("K", "공덕자이 74", "공덕자이", 99000, 74.5, "8/21층", "공덕역", 3, 10, 37.5432, 126.9555, "park", []),
     ("L", "마포한신 52", "마포한신", 64000, 52.0, "6/12층", "애오개역", 9, 6, 37.5515, 126.9500, "lee", []),
+]
+# 전월세·다른 유형 매물 (만원). label, title, 유형, 단지·건물, 전세 보증금, 월세 보증금, 월세, 전용, 공급, 방, 욕실, 층,
+# 역, 도보, 공원, lat, lng, 담당, 관리비, 입주, 설명
+RENTALS_T1 = [
+    ("M", "공덕래미안 전세 59", "apartment", "공덕래미안", 52000, None, None, 59.9, 84.0, 3, 2, "8/20층", "공덕역", 6, 7,
+     37.5440, 126.9540, "park", 25, "2026-12-20 이후", "전세. 남향, 2024년 도배·장판. 전세대출 가능."),
+    ("N", "도화하이빌 전세", "villa", "도화하이빌", 28000, None, None, 49.5, 62.0, 2, 1, "3/5층", "마포역", 8, 5,
+     37.5410, 126.9480, "lee", 5, "즉시", "빌라 전세. 2015년 준공, 주차 1대. 근저당 없다고 함(등기 확인 필요)."),
+    ("O", "공덕파크텔 월세", "officetel", "공덕파크텔", None, 1000, 75, 26.4, 52.0, 1, 1, "11/18층", "공덕역", 2, 10,
+     37.5452, 126.9512, "kim", 12, "협의", "원룸형 오피스텔. 풀옵션, 관리비에 인터넷 포함."),
+    ("P", "염리동 투룸 월세", "villa", "염리그린빌", None, 3000, 90, 39.6, 48.0, 2, 1, "2/4층", "대흥역", 9, 6,
+     37.5500, 126.9450, "lee", 7, "2026-12-01", "투룸 빌라. 2019년 수리. 반려동물 협의."),
+]
+# 매물 → (의뢰인, 연락처, 일반/전속, 의뢰 만료일, 거주 상태, 세입자 연락처, 방문 안내, 출입 정보). 모두 가상의 값
+MANDATES_T1 = {
+    "A": ("최영호", "010-0000-1111", "exclusive", "2026-12-31", "tenant", "010-0000-2222",
+          "평일 18시 이후, 하루 전 세입자에게 연락", "공동현관 1234* (샘플)"),
+    "N": ("윤미경", "010-0000-3333", "general", None, "vacant", None, "언제든 가능, 열쇠는 사무소 보관", "열쇠: 사무소 금고 (샘플)"),
+}
+# 전세·월세 고객: 이름, 담당, 연락처, 거래 종류, 보증금 한도, 월세 한도, 최소 전용, 역 도보, 원하는 점
+RENT_CUSTOMERS_T1 = [
+    ("정다은", "park", "010-0000-4444", "전세", 30000, None, 45, 10, ["역세권"]),
+    ("한지훈", "kim", "010-0000-5555", "월세", 3000, 80, 20, 10, []),
 ]
 # 매물 설명 (중개사가 등록할 때 적는 내용, 샘플)
 DESCRIPTIONS = {
@@ -201,6 +227,93 @@ def seed_public(conn) -> None:
     ps.store_subway_stations(conn, sts)
 
 
+def _insert_listings(conn, tenant, rows, users, ids, district: str, sample_desc: str | None = None) -> None:
+    """매물 샘플. sample_desc가 없으면 DESCRIPTIONS(하늘 사무소 설명)를 쓴다"""
+    for i, (label, title, cx, price, area, floor, st, walk, park, lat, lng, agent, hist) in enumerate(rows):
+        lid = conn.execute(
+            """INSERT INTO listings (tenant_id, agent_id, label, title, complex_name, address, district, price, area_m2,
+                                     floor, station, station_walk_min, park_walk_min, lat, lng, description, source,
+                                     source_date, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (tenant, users[agent], label, title, cx, f"서울 {district} {cx}로 {10 + len(cx)}", district, price, area, floor,
+             st, walk, park, lat, lng, DESCRIPTIONS.get(label, "") + " (시연용 샘플 매물)" if sample_desc is None
+             else sample_desc, "중개사 직접 등록 (샘플)", "2026-10-28", f"2026-10-{1 + i:02d} 10:00+09"),
+        ).fetchone()["id"]
+        ids[(tenant, label)] = lid
+        for p, at in hist or [(price, "2026-10-01")]:
+            conn.execute("INSERT INTO listing_price_history (listing_id, price, changed_at) VALUES (%s,%s,%s)", (lid, p, at))
+
+
+def _seed_office(conn, t1: int, users: dict, ids: dict) -> dict:
+    """하늘 사무소의 전월세 매물·의뢰인·현장 메모·고객·거래·상담 기록. 고객 이름 → id"""
+    # 전월세·다른 매물 유형 샘플 (PRD 1단계). L은 매매와 전세를 함께 내놓은 매물
+    for i, (label, title, ptype, cx, jeonse, mdep, mrent, area, supply, rooms, baths, floor, st, walk, park, lat, lng,
+            agent, fee, move_in, desc) in enumerate(RENTALS_T1):
+        lid = conn.execute(
+            """INSERT INTO listings (tenant_id, agent_id, label, title, property_type, complex_name, address, district,
+                                     jeonse_deposit, monthly_deposit, monthly_rent, area_m2, supply_m2, rooms, baths, floor,
+                                     station, station_walk_min, park_walk_min, lat, lng, maintenance_fee, move_in,
+                                     description, source, source_date, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,'마포구',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                       '중개사 직접 등록 (샘플)','2026-10-28',%s) RETURNING id""",
+            (t1, users[agent], label, title, ptype, cx, f"서울 마포구 {cx}길 {20 + i}", jeonse, mdep, mrent, area, supply,
+             rooms, baths, floor, st, walk, park, lat, lng, fee, move_in, desc + " (시연용 샘플 매물)",
+             f"2026-10-{20 + i:02d} 10:00+09")).fetchone()["id"]
+        ids[(t1, label)] = lid
+        conn.execute("INSERT INTO listing_price_history (listing_id, price, changed_at) VALUES (%s,%s,'2026-10-20')",
+                     (lid, jeonse if jeonse is not None else mdep))
+    conn.execute("UPDATE listings SET jeonse_deposit = 38000, maintenance_fee = 18, move_in = '2027-01 이후' WHERE id = %s",
+                 (ids[(t1, "L")],))
+    # 의뢰인·의뢰 조건 샘플 (연락처·출입 정보는 암호문으로만 저장)
+    for label, (oname, ophone, kind, ends, occupancy, tphone, rule, access) in MANDATES_T1.items():
+        oid = conn.execute(
+            """INSERT INTO owners (tenant_id, name, phone_enc, phone_last4, relation, privacy_consent_at, created_by)
+               VALUES (%s,%s,%s,%s,'본인','2026-10-20 10:00+09',%s) RETURNING id""",
+            (t1, oname, vault.seal(ophone), vault.last4(ophone), users["kim"])).fetchone()["id"]
+        conn.execute(
+            """INSERT INTO mandates (listing_id, tenant_id, owner_id, kind, starts_on, ends_on, occupancy, tenant_phone_enc,
+                                     tenant_phone_last4, visit_rule, access_enc, updated_by)
+               VALUES (%s,%s,%s,%s,'2026-10-20',%s,%s,%s,%s,%s,%s,%s)""",
+            (ids[(t1, label)], t1, oid, kind, ends, occupancy, vault.seal(tphone), vault.last4(tphone), rule,
+             vault.seal(access), users["kim"]))
+
+    for label, agent, text in NOTES:
+        conn.execute("INSERT INTO listing_notes (listing_id, user_id, text, created_at) VALUES (%s,%s,%s,'2026-10-28 18:00+09')",
+                     (ids[(t1, label)], users[agent], text))
+
+    cust = {}
+    for name, agent, phone, budget, area_min, walk, prefs, first_home in CUSTOMERS_T1:
+        cust[name] = conn.execute(
+            """INSERT INTO customers (tenant_id, agent_id, name, deal_type, phone, budget_max, area_min, district,
+                                      station_walk_max, preferences, first_home, created_at)
+               VALUES (%s,%s,%s,'아파트 매수',%s,%s,%s,'마포구',%s,%s,%s,'2026-10-15 10:00+09') RETURNING id""",
+            (t1, users[agent], name, phone, budget, area_min, walk, prefs, first_home)).fetchone()["id"]
+    for name, agent, phone, deal_type, budget, rent_max, area_min, walk, prefs in RENT_CUSTOMERS_T1:
+        cust[name] = conn.execute(
+            """INSERT INTO customers (tenant_id, agent_id, name, deal_type, phone, budget_max, monthly_rent_max, area_min,
+                                      district, station_walk_max, preferences, privacy_consent_at, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'마포구',%s,%s,'2026-10-20 10:00+09','2026-10-20 10:00+09') RETURNING id""",
+            (t1, users[agent], name, deal_type, phone, budget, rent_max, area_min, walk, prefs)).fetchone()["id"]
+    agent_of = {name: users[agent] for name, agent, *_ in CUSTOMERS_T1}
+    for label, name, stage, note, changed in DEALS_T1:
+        dropped = stage == "dropped"
+        did = conn.execute(
+            """INSERT INTO deals (tenant_id, listing_id, customer_id, agent_id, stage, next_action, dropped_reason,
+                                  stage_changed_at, created_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+            (t1, ids[(t1, label)], cust[name], agent_of[name], stage, None if dropped else note,
+             note if dropped else None, f"{changed} 10:00+09", "2026-10-15 10:00+09")).fetchone()["id"]
+        conn.execute("INSERT INTO deal_events (deal_id, from_stage, to_stage, user_id, at) VALUES (%s, NULL, %s, %s, %s)",
+                     (did, stage, agent_of[name], f"{changed} 10:00+09"))
+    for text, at in [("1차 상담. 예산 8억, 전용 59㎡ 이상, 통학·공원 중요", "2026-10-17 14:00+09"),
+                     ("2차 상담. E 아현숲 제외(면적 부족)", "2026-10-24 15:00+09"),
+                     ("A 마포한강뷰 방문→협의", "2026-10-28 11:00+09")]:
+        conn.execute("INSERT INTO activities (customer_id, user_id, text, at) VALUES (%s,%s,%s,%s)",
+                     (cust["김하늘"], users["kim"], text, at))
+
+    return cust
+
+
 def seed() -> None:
     with tx() as conn:
         conn.execute("SELECT pg_advisory_xact_lock(4243)")
@@ -209,7 +322,7 @@ def seed() -> None:
         log.info("시드 데이터 생성")
         t1 = conn.execute("INSERT INTO tenants (name) VALUES ('하늘공인중개사사무소') RETURNING id").fetchone()["id"]
         t2 = conn.execute("INSERT INTO tenants (name) VALUES ('연희공인중개사사무소') RETURNING id").fetchone()["id"]
-        pw = hash_password("demo1234")
+        pw = hash_password(DEMO_PASSWORD)
         users = {}
         for key, email, name, role in AGENTS_T1:
             users[key] = conn.execute("INSERT INTO users (tenant_id, email, name, role, password_hash) VALUES (%s,%s,%s,%s,%s) RETURNING id",
@@ -218,57 +331,15 @@ def seed() -> None:
                                       (t2, "agent@other.test", "이연희", "agent", pw)).fetchone()["id"]
 
         ids = {}
-        for tenant, rows in [(t1, LISTINGS_T1), (t2, LISTINGS_T2)]:
-            district = "마포구" if tenant == t1 else "서대문구"
-            for i, (label, title, cx, price, area, floor, st, walk, park, lat, lng, agent, hist) in enumerate(rows):
-                lid = conn.execute(
-                    """INSERT INTO listings (tenant_id, agent_id, label, title, complex_name, address, district, price, area_m2,
-                                             floor, station, station_walk_min, park_walk_min, lat, lng, description, source,
-                                             source_date, created_at)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                    (tenant, users[agent], label, title, cx, f"서울 {district} {cx}로 {10 + len(cx)}", district, price, area, floor,
-                     st, walk, park, lat, lng, DESCRIPTIONS.get(label, "") + " (시연용 샘플 매물)" if tenant == t1
-                     else "시연용 샘플 매물입니다. 실제 매물이 아닙니다.", "중개사 직접 등록 (샘플)",
-                     "2026-10-28", f"2026-10-{1 + i:02d} 10:00+09"),
-                ).fetchone()["id"]
-                ids[(tenant, label)] = lid
-                for p, at in hist or [(price, "2026-10-01")]:
-                    conn.execute("INSERT INTO listing_price_history (listing_id, price, changed_at) VALUES (%s,%s,%s)", (lid, p, at))
-
-        for label, agent, text in NOTES:
-            conn.execute("INSERT INTO listing_notes (listing_id, user_id, text, created_at) VALUES (%s,%s,%s,'2026-10-28 18:00+09')",
-                         (ids[(t1, label)], users[agent], text))
-
-        cust = {}
-        for name, agent, phone, budget, area_min, walk, prefs, first_home in CUSTOMERS_T1:
-            cust[name] = conn.execute(
-                """INSERT INTO customers (tenant_id, agent_id, name, deal_type, phone, budget_max, area_min, district,
-                                          station_walk_max, preferences, first_home, created_at)
-                   VALUES (%s,%s,%s,'아파트 매수',%s,%s,%s,'마포구',%s,%s,%s,'2026-10-15 10:00+09') RETURNING id""",
-                (t1, users[agent], name, phone, budget, area_min, walk, prefs, first_home)).fetchone()["id"]
+        _insert_listings(conn, t1, LISTINGS_T1, users, ids, "마포구")
+        _insert_listings(conn, t2, LISTINGS_T2, users, ids, "서대문구", "시연용 샘플 매물입니다. 실제 매물이 아닙니다.")
+        _seed_office(conn, t1, users, ids)
         other_c = conn.execute(
             """INSERT INTO customers (tenant_id, agent_id, name, deal_type, budget_max, area_min, district)
                VALUES (%s,%s,'이도윤','아파트 매수',70000,59,'서대문구') RETURNING id""", (t2, users["other"])).fetchone()["id"]
 
-        agent_of = {name: users[agent] for name, agent, *_ in CUSTOMERS_T1}
-        for label, name, stage, note, changed in DEALS_T1:
-            dropped = stage == "dropped"
-            did = conn.execute(
-                """INSERT INTO deals (tenant_id, listing_id, customer_id, agent_id, stage, next_action, dropped_reason,
-                                      stage_changed_at, created_at)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                (t1, ids[(t1, label)], cust[name], agent_of[name], stage, None if dropped else note,
-                 note if dropped else None, f"{changed} 10:00+09", "2026-10-15 10:00+09")).fetchone()["id"]
-            conn.execute("INSERT INTO deal_events (deal_id, from_stage, to_stage, user_id, at) VALUES (%s, NULL, %s, %s, %s)",
-                         (did, stage, agent_of[name], f"{changed} 10:00+09"))
         conn.execute("""INSERT INTO deals (tenant_id, listing_id, customer_id, agent_id, stage, next_action)
                         VALUES (%s,%s,%s,%s,'visit','주말 방문')""", (t2, ids[(t2, "A")], other_c, users["other"]))
-
-        for text, at in [("1차 상담. 예산 8억, 전용 59㎡ 이상, 통학·공원 중요", "2026-10-17 14:00+09"),
-                         ("2차 상담. E 아현숲 제외(면적 부족)", "2026-10-24 15:00+09"),
-                         ("A 마포한강뷰 방문→협의", "2026-10-28 11:00+09")]:
-            conn.execute("INSERT INTO activities (customer_id, user_id, text, at) VALUES (%s,%s,%s,%s)",
-                         (cust["김하늘"], users["kim"], text, at))
 
         for cx, area, deals in TRADES:
             for i, (price, d) in enumerate(deals):
@@ -294,3 +365,47 @@ def seed() -> None:
             )
         conn.execute("INSERT INTO ingest_jobs (tenant_id, kind, status, detail, finished_at) VALUES (NULL,'seed','done',%s, now())",
                      (f"시드 문서 {len(DOCS)}건 인덱싱",))
+
+
+def seed_demo(admin_email: str) -> dict:
+    """운영 DB의 기존 사무소(관리자 이메일로 찾음)에 시연용 샘플 매물·의뢰인·고객·거래·상담 기록·사무소 자료를 넣는다.
+
+    샘플은 모두 그 관리자 한 명이 담당한다. 공용 문서·공공데이터(실거래가 등)에는 샘플을 섞지 않는다:
+    운영의 공용 자료는 bootstrap-public이 받은 실제 자료만 둔다. 같은 사무소에 다시 실행하면 아무것도 하지 않는다.
+    """
+    with tx() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(4244)")
+        admin = conn.execute("SELECT id, tenant_id FROM users WHERE email = %s AND active",
+                             (admin_email.strip().lower(),)).fetchone()
+        if not admin:
+            raise ValueError(f"활성 계정이 없습니다: {admin_email}")
+        t = admin["tenant_id"]
+        office = conn.execute("SELECT name FROM tenants WHERE id = %s", (t,)).fetchone()["name"]
+        has_base = conn.execute("SELECT 1 FROM listings WHERE tenant_id = %s AND source = '중개사 직접 등록 (샘플)' "
+                                "AND label NOT LIKE %s LIMIT 1", (t, seed_seoul.LABEL_PREFIX + "%")).fetchone()
+        docs = [] if has_base else [d for d in DOCS if d["tenant"] == 1]
+        if not has_base:
+            users = {key: admin["id"] for key, *_ in AGENTS_T1}
+            ids: dict = {}
+            _insert_listings(conn, t, LISTINGS_T1, users, ids, "마포구")
+            _seed_office(conn, t, users, ids)
+        # 서울 전역 매물: 사무소 계정에 돌아가며 맡긴다 (기본 샘플이 이미 있는 사무소에도 따로 넣는다)
+        agent_ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM users WHERE tenant_id = %s AND active ORDER BY id", (t,)).fetchall()]
+        seoul = seed_seoul.insert(conn, t, agent_ids)
+        seoul_deals = seed_seoul.insert_deals(conn, t)  # 서울 매물에 묶인 샘플 고객·거래 (이미 서울 매물만 있던 사무소에도)
+        if has_base and not seoul and not seoul_deals:
+            return {"tenant_id": t, "office": office, "created": False}
+        for d in docs:
+            rag.ingest_document(
+                conn, tenant_id=t, source_type=d["source_type"], title=d["title"], publisher=d["publisher"],
+                published_at=date.fromisoformat(d["published_at"]), text=d["text"],
+                effective_date=date.fromisoformat(d["effective_date"]) if d.get("effective_date") else None,
+                region=d.get("region"), url=d.get("url"), license=d.get("license", "시연용 샘플"), facts=d.get("facts"),
+            )
+        counts = {k: conn.execute(f"SELECT count(*) AS n FROM {k} WHERE tenant_id = %s", (t,)).fetchone()["n"]
+                  for k in ("listings", "customers", "deals")}
+        conn.execute("INSERT INTO ingest_jobs (tenant_id, kind, status, detail, finished_at) VALUES (%s,'seed-demo','done',%s, now())",
+                     (t, f"시연 샘플: 매물 {counts['listings']}(서울 전역 {seoul} 추가), 고객 {counts['customers']}, "
+                         f"거래 {counts['deals']}(서울 전역 {seoul_deals} 추가), 사무소 자료 {len(docs)}"))
+    return {"tenant_id": t, "office": office, "created": True, **counts, "documents": len(docs), "seoul_listings": seoul, "seoul_deals": seoul_deals}

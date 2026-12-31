@@ -25,6 +25,8 @@ type Doc = {
   chunks: number;
   first_chunk: string;
   mine: boolean;
+  public_source?: boolean;
+  indexed_at?: string;
 };
 type Item = { kind: "doc"; doc: Doc } | { kind: "hit"; ev: Evidence };
 type Customer = { id: number; name: string; agent_name: string };
@@ -55,12 +57,14 @@ export default function LibraryView(_: ViewProps) {
   const [q, setQ] = useState(mem.q);
   const [type, setType] = useState(mem.type);
   const [sel, setSel] = useState<string | null>(mem.sel);
+  const [onlyPublic, setOnlyPublic] = useState(false);
   const [items, setItems] = useState<Item[]>([]);
   const [batch, setBatch] = useState(0);              // 결과 묶음이 바뀔 때만 목록 등장 움직임
   const [loading, setLoading] = useState<string | null>("불러오는 중…");
   const [docs, setDocs] = useState<Record<number, Doc>>({});
   const [detail, setDetail] = useState<Evidence | null>(null);
 
+  const publicRef = useRef(false);
   const qRef = useRef(mem.q);
   const typeRef = useRef(mem.type);
   const timer = useRef(0);
@@ -77,11 +81,11 @@ export default function LibraryView(_: ViewProps) {
     let next: Item[] = [];
     try {
       if (query) {
-        const r = await api<{ items: Evidence[] }>("GET", `/evidence/search?q=${encodeURIComponent(query)}${t ? `&type=${t}` : ""}`);
+        const r = await api<{ items: Evidence[] }>("GET", `/evidence/search?q=${encodeURIComponent(query)}${publicRef.current ? "&public_only=true" : ""}${t ? `&type=${t}` : ""}`);
         next = r.items.map((e) => ({ kind: "hit", ev: remember(e) as Evidence }));
       } else {
         const ds = await api<Doc[]>("GET", `/documents${t ? `?type=${t}` : ""}`);
-        setDocs((prev) => ({ ...prev, ...Object.fromEntries(ds.map((d) => [d.id, d])) }));
+        setDocs((prev) => ({ ...(t ? prev : {}), ...Object.fromEntries(ds.map((d) => [d.id, d])) }));
         next = ds.map((d) => ({ kind: "doc", doc: d }));
       }
     } catch (e) {
@@ -95,6 +99,7 @@ export default function LibraryView(_: ViewProps) {
 
   // 검색 결과에서도 '내가 추가한 자료'인지 알 수 있도록 문서 목록을 한 번 받아 둔다
   const reload = useCallback(async () => {
+    if (!qRef.current.trim() && !typeRef.current) { await search(); return; }
     try {
       const ds = await api<Doc[]>("GET", "/documents");
       setDocs(Object.fromEntries(ds.map((d) => [d.id, d])));
@@ -104,11 +109,15 @@ export default function LibraryView(_: ViewProps) {
 
   useEffect(() => {
     void reload();
-    return () => { seq.current++; window.clearTimeout(timer.current); };
+    const interval = window.setInterval(() => { if (!document.hidden) void reload(); }, 60000);
+    return () => { window.clearInterval(interval); seq.current++; window.clearTimeout(timer.current); };
   }, [reload]);
 
   // 오른쪽에 보일 문서 조각: 고른 것, 없으면 첫 결과
-  const shown = sel ?? (items[0] ? itemId(items[0]) : null);
+  const shared = Object.values(docs).filter((d) => d.public_source);
+  const visible = onlyPublic ? items.filter((it) => it.kind === "doc" ? it.doc.public_source :
+    typeof it.ev.document_id === "number" && docs[it.ev.document_id]?.public_source) : items;
+  const shown = sel && visible.some((it) => itemId(it) === sel) ? sel : (visible[0] ? itemId(visible[0]) : null);
   useEffect(() => {
     if (!shown) { setDetail(null); return; }
     let live = true;
@@ -146,6 +155,7 @@ export default function LibraryView(_: ViewProps) {
 
   // 새로 추가한 자료를 바로 보여 준다
   const afterAdd = useCallback((firstChunk: string | null) => {
+    publicRef.current = false; setOnlyPublic(false);
     qRef.current = ""; typeRef.current = "";
     mem.q = ""; mem.type = ""; mem.sel = firstChunk;
     setQ(""); setType(""); setSel(firstChunk);
@@ -198,6 +208,15 @@ export default function LibraryView(_: ViewProps) {
               </button>
             ))}
           </div>
+          <div className="types">
+            {Object.values(docs).some((d) => d.public_source !== undefined) && (
+              <button type="button" aria-pressed={onlyPublic} onClick={() => {
+                choose(null); publicRef.current = !onlyPublic; setOnlyPublic(!onlyPublic); setQ(""); qRef.current = mem.q = ""; pickType("");
+              }}>공용 자료 {shared.length}건</button>
+            )}
+            <button type="button" onClick={() => void reload()}>새로고침</button>
+            <button type="button" onClick={() => navigate(askHash("최근 수집한 공용 자료 보여줘"))}>최근 자료 질문</button>
+          </div>
           <button type="button" className="btn btn--sm" data-act="lib-ask" style={{ justifySelf: "start" }} onClick={ask}>
             이 내용으로 질문하기 (매물·실거래가 함께)
           </button>
@@ -205,9 +224,9 @@ export default function LibraryView(_: ViewProps) {
         <div id="lib-hits" aria-busy={loading ? true : undefined}>
           {loading ? (
             <p className="loading">{loading}</p>
-          ) : items.length ? (
+          ) : visible.length ? (
             <div key={batch}>
-              {items.map((it, i) => {
+              {visible.map((it, i) => {
                 const id = itemId(it);
                 return (
                   <motion.button
@@ -220,7 +239,7 @@ export default function LibraryView(_: ViewProps) {
                       <>
                         <div className="t"><span className="typeword">{it.doc.type_label}</span>{it.doc.title}</div>
                         <div className="m">
-                          {it.doc.org} · {it.doc.date}{it.doc.effective_date ? ` · 시행 ${it.doc.effective_date}` : ""} · 조각 {it.doc.chunks}개
+                          {it.doc.public_source && "공용 · "}{it.doc.org} · {it.doc.date}{it.doc.effective_date ? ` · 시행 ${it.doc.effective_date}` : ""} · 조각 {it.doc.chunks}개{it.doc.public_source && it.doc.indexed_at && ` · 적재 ${new Date(it.doc.indexed_at).toLocaleDateString("ko-KR")}`}
                         </div>
                       </>
                     ) : (
@@ -272,12 +291,17 @@ export default function LibraryView(_: ViewProps) {
 function AddDocDialog({ close, onDone }: { close: () => void; onDone: (r: { first_chunk: string }) => void }) {
   const toast = useToast();
   const [busy, run] = useBusy();
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
-  const [region, setRegion] = useState("");
+  // 제출 순간 입력칸의 값을 직접 읽는다: 붙여넣고 곧바로 누르면 상태가 아직 반영되지 않아 빈 값으로 검사될 수 있다
+  const title = useRef<HTMLInputElement>(null);
+  const text = useRef<HTMLTextAreaElement>(null);
+  const region = useRef<HTMLInputElement>(null);
 
   const ok = async () => {
-    const body = { title: title.trim(), text: text.trim(), region: region.trim() || null };
+    const body = {
+      title: title.current?.value.trim() ?? "",
+      text: text.current?.value.trim() ?? "",
+      region: region.current?.value.trim() || null,
+    };
     if (!body.title || body.text.length < 5) { toast("제목과 내용을 적어 주세요."); return; }
     const r = await run(() => api<{ first_chunk: string }>("POST", "/documents", body));
     if (!r) return;
@@ -292,11 +316,11 @@ function AddDocDialog({ close, onDone }: { close: () => void; onDone: (r: { firs
       <p className="muted lib-dlg-note">
         우리 사무소에서만 보이며, 질문 검색과 고객 자료의 근거로 바로 쓰입니다. 단지 이름을 적으면 그 단지 매물을 찾을 때 함께 봅니다.
       </p>
-      <label>제목<input id="doc-title" maxLength={200} placeholder="예: 용강리버뷰 단지 확인 내용" value={title} onChange={(e) => setTitle(e.target.value)} /></label>
+      <label>제목<input id="doc-title" maxLength={200} placeholder="예: 용강리버뷰 단지 확인 내용" ref={title} /></label>
       <label>내용<textarea id="doc-text" rows={8} maxLength={20000}
         placeholder="예: 용강리버뷰 아파트는 2026년 학구도 기준 용강초 배정 구역입니다(교육지원청 확인, 2026-10)."
-        value={text} onChange={(e) => setText(e.target.value)} /></label>
-      <label>지역 (선택)<input id="doc-region" maxLength={30} placeholder="예: 마포구" value={region} onChange={(e) => setRegion(e.target.value)} /></label>
+        ref={text} /></label>
+      <label>지역 (선택)<input id="doc-region" maxLength={30} placeholder="예: 마포구" ref={region} /></label>
       <div className="btns">
         <button type="button" className="btn" data-act="close-dialog">취소</button>
         <button type="button" className="btn btn--main" data-act="add-doc-ok" disabled={busy} onClick={ok}>추가</button>

@@ -63,7 +63,13 @@ export function UiLayer() {
     if (!d) return;
     if (render && !d.open) {
       d.showModal();
-      requestAnimationFrame(() => d.querySelector<HTMLElement>("input, select, textarea, button")?.focus());
+      // 첫 입력칸에 포커스. 화면이 바빠 이 프레임이 늦게 오면 사용자가 이미 다른 칸에 적고 있을 수 있으므로,
+      // 포커스가 대화상자 안의 칸에 있으면 건드리지 않는다 (본문 글자가 제목 칸으로 들어가던 문제)
+      requestAnimationFrame(() => {
+        const a = document.activeElement;
+        if (a && a !== d && d.contains(a)) return;
+        d.querySelector<HTMLElement>("input, select, textarea, button")?.focus();
+      });
     } else if (!render && d.open) d.close();
   }, [render]);
 

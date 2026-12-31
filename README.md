@@ -5,17 +5,22 @@
 - **지도**: 매물이 고객과의 거래에서 어느 단계에 있는지(소개 → 방문 → 협의 → 계약 → 완료)를 색과 칸으로 보여 줍니다.
 - **고객 자료**: 비교표와 문의 답변을 근거 출처가 달린 문서로 만들고, 승인한 판만 인쇄·PDF나 링크로 고객에게 보냅니다.
 
-구성은 **웹 화면 + FastAPI 애플리케이션 1개 + PostgreSQL(pgvector) 1개**입니다. 캐시, 메시지 큐, 별도 벡터 DB는 두지 않습니다.
+구성은 **웹 화면 + FastAPI + 자동 수집기(rag-refresh) + PostgreSQL(pgvector)**입니다. 캐시, 메시지 큐, 별도 벡터 DB는 두지 않습니다.
 설계 배경은 `docs/redesign.md`, API 계약은 `docs/API.md`, 클릭 시안은 `docs/prototype/index.html`에 있습니다.
+
+[RAG 운영 가이드](docs/RAG_OPERATIONS.md)에서 자동 수집 주기, 벡터 적재 확인 SQL, 자료실·채팅·관리자 화면 점검과 배포 절차를 확인할 수 있습니다.
 
 ## 실행 (Docker)
 
 ```bash
-cp .env.example .env          # 선택: ANTHROPIC_API_KEY, DATA_GO_KR_SERVICE_KEY, JWT_SECRET
+cp .env.example .env          # DATA_GO_KR_SERVICE_KEY, JWT_SECRET 등 설정
+# .env에 LLM_PROVIDER=none을 명시 (아주LLM 연동 전)
 docker compose up -d --build
 ```
 
 ### 공공데이터 API 키
+
+2026-12-18 기준 신청·승인 조건과 MVP 대응은 [외부 API 확보 및 이용 조건](docs/API_ACCESS.md)을 참고합니다.
 
 공공데이터포털에서 승인된 API들은 `.env`의 `DATA_GO_KR_SERVICE_KEY` **한 값**을 함께 사용합니다. 포털에 표시되는 Encoding 키와 Decoding 키 중 어느 쪽이든 넣을 수 있으며, 키를 코드나 Git에 커밋하지 않습니다.
 
@@ -39,9 +44,21 @@ python scripts/smoke_public_data_live.py
 
 - 현행법령 본문(`15057358`): 국가법령정보 공동활용에서 발급받은 기관 ID를 `LAW_GO_KR_OC`에 입력
 - VWorld 지도·공간정보(`15058805`): VWorld 개발자센터의 `VWORLD_API_KEY`와 신청 시 등록한 `VWORLD_API_DOMAIN`을 함께 입력
-- 도로명주소 검색·좌표: 도로명주소 개발자센터에서 발급받은 `JUSO_API_KEY` 입력
+- 도로명주소 검색: 도로명주소 개발자센터에서 발급받은 `JUSO_API_KEY` 입력. 좌표제공 API는 별도 승인키와 연동 방식 확정이 필요합니다.
 
-현재 기본 지도(OpenStreetMap)와 핵심 매물 업무는 이 별도 설정이 없어도 동작합니다.
+핵심 매물 업무는 이 별도 설정이 없어도 동작합니다.
+
+### 지도: 네이버 지도 (없으면 OpenStreetMap)
+
+지도는 네이버 클라우드 플랫폼의 **Maps(Dynamic Map)**로 그립니다.
+
+1. 네이버 클라우드 콘솔 > AI·NAVER API(또는 Maps) > Application에서 앱을 만들고 **Dynamic Map**을 선택합니다.
+2. **Web 서비스 URL**에 화면 주소를 모두 등록합니다. 예: `https://junggae-mate.kro.kr`, `https://junggae-mate.pages.dev`, 개발용 `http://localhost:5173`, 서버가 화면을 함께 내려줄 때 `http://localhost:8000`
+3. 서버 `.env`에 `NAVER_CLIENT_ID`(필수)와 `NAVER_CLIENT_SECRET`을 넣고 app 컨테이너를 다시 시작합니다.
+
+- 화면은 Client ID만 `/api/public-config`에서 받아 지도 스크립트(`ncpKeyId`)에 씁니다. Client ID는 원래 브라우저에 보이는 공개 값입니다.
+- `NAVER_CLIENT_SECRET`은 지오코딩 같은 서버 전용 REST API용입니다. 화면에 내보내지 않고, 지금 지도 표시에는 쓰지 않습니다.
+- Client ID가 없거나 인증이 실패하면(등록하지 않은 화면 주소 등) 지도는 자동으로 OpenStreetMap으로 바뀝니다. 브라우저 콘솔에 "네이버 지도 인증 실패" 안내가 남습니다.
 
 - 작업 화면: http://localhost:8000/app.html (http://localhost:8000 도 같은 곳으로 이동)
 - API 문서(OpenAPI): http://localhost:8000/docs
@@ -65,10 +82,11 @@ python scripts/smoke_public_data_live.py
 |---|---|
 | **Hood AI** (맨 왼쪽 메뉴) | 모든 질문의 입구. 누를 때마다 새 대화(Hood Chat)로 시작하고, 하던 대화는 왼쪽 '이전 대화'에서 엽니다. "안녕하세요, 이름" 아래 입력창(자료 추가 · 기사 포함 · 보내기). 대화처럼 이어 묻기("그중 7억 이하만"), 답마다 맞는 매물·작은 지도·출처 각주, [지도에서 보기]로 지도에 맞는 매물 강조. 마우스를 올리면 보고서·사용량(검색 경로·응답 시간 포함)·설정 |
 | **Ask Hood** (이름 왼쪽, `/` 키) | 어느 화면에서든 오른쪽 패널로 바로 묻기. 패널의 대화는 Hood AI 화면과 따로 이어지며, 패널 안 시계 아이콘으로 이전 대화를 불러와 이어 묻기 |
-| **지도** | 단계별 색 핀(칸 = 진행 정도, 숫자 = 연결된 고객 수), 내 매물/사무소 전체, 단계 필터. 핀을 누르면 왼쪽에 거래(단계 변경), **확인할 사항**(출처 연결), **현장 메모**(사무소 누구나 작성, 질문 검색에 쓰임), 매물 정보. 지도를 눌러 매물 등록 |
+| **지도** | 단계별 색 핀(칸 = 진행 정도, 숫자 = 연결된 고객 수), 내 매물/사무소 전체, 단계 필터, **거래 종류 필터(매매·전세·월세)**. 핀을 누르면 왼쪽에 거래(단계 변경), **확인할 사항**(출처 연결), **현장 메모**(사무소 누구나 작성, 질문 검색에 쓰임), **의뢰인·방문 안내**(집주인 연락처·의뢰 조건·출입 정보, 가림 표시 후 [보기]), 매물 정보. 지도를 눌러 매물 등록(아파트·오피스텔·빌라·원룸 등, 매매가·전세 보증금·월세를 함께 내놓을 수 있음) |
 | **공공데이터** (관리자) | 매매·전월세·K-apt·건축물대장·지하철 데이터를 서버의 공공데이터포털 키로 수집하고 최근 작업의 완료·실패 상태를 확인. API 키 값은 브라우저에 전달하지 않음 |
 | **거래** | 단계별 보드, 내 거래/사무소 전체, 단계 이동 |
-| **고객** | 찾는 조건, 거래, 고객 자료, 상담 기록. [조건에 맞는 매물 지도에서 보기] [비교표 작성] [문의 답변 작성] |
+| **고객** | 찾는 조건(매수 예산 / 전세·월세 보증금·월세 한도), 거래, 고객 자료, 상담 기록. 연락처는 끝 4자리만 보이고 [보기]로 원문(감사 기록), 개인정보 동의 기록. [조건에 맞는 매물 지도에서 보기] [비교표 작성] [문의 답변 작성] |
+| **사무소** (관리자) | 중개사 계정 추가, 계정 정지(로그인·기존 토큰 즉시 차단) + 담당 고객·매물·진행 중 거래 인계, 고객 연락처를 담당 중개사만 보게 하는 설정 |
 | **자료실** | 법령·정책·사무소 문서·기사 검색, 원문 확인, 고객 문의 답변에 인용, [이 내용으로 질문하기], **[자료 추가]**(중개사가 단지 정보·학구도 확인 결과 등을 직접 적으면 바로 검색 근거가 됨), (관리자) 파일 등록 |
 | **고객 자료** | A4 문서. 본문 각주 → 출처 목록. 작성 → 검토 → 승인 → 인쇄/PDF·링크 |
 
@@ -88,6 +106,14 @@ python scripts/smoke_public_data_live.py
 - 매물 수정·거래 종료는 **매물 담당이나 관리자**만 할 수 있습니다.
 - 고객 자료 승인은 **고객 담당이나 관리자**만 할 수 있습니다.
 - 한 매물이 계약 단계가 되어도 같은 매물의 다른 거래는 **자동으로 무산 처리하지 않고** 안내만 합니다.
+- 의뢰인·방문 안내는 사무소 누구나 보고(방문 약속에 필요), **매물 담당이나 관리자**만 고칩니다.
+
+### 개인정보 (연락처·출입 정보)
+
+- 고객·의뢰인·세입자 연락처와 출입 비밀번호는 **암호문으로만 저장**합니다(`DATA_ENCRYPTION_KEY`, 비우면 `JWT_SECRET`에서 파생한 키). 예전 버전의 평문 연락처는 기동할 때 암호문으로 옮기고 지웁니다.
+- 목록·상세에는 끝 4자리만(`***-****-1234`) 보이고, [보기]를 누를 때만 원문을 내려주며 **볼 때마다 감사 기록**(무엇을 봤는지만)을 남깁니다.
+- 출입 정보는 매물을 거래 종료하면 자동으로 지웁니다. 이 정보들은 질문 검색·고객 자료·LLM 프롬프트에 넣지 않습니다.
+- 관리자가 '고객 연락처는 담당 중개사와 관리자만 보기'를 켜면 다른 중개사에게는 가림 표시도 보이지 않습니다.
 
 ## 테스트
 
@@ -125,6 +151,70 @@ PUBLIC_BASE_URL=https://api-junggae-mate.kro.kr
 CORS_ORIGINS=https://junggae-mate.kro.kr,https://junggae-mate.pages.dev
 ```
 
+### 운영 모드로 처음 띄우기
+
+운영 서버의 `.env`에는 아래를 더 둔다. `APP_ENV=production`이면 약한 `JWT_SECRET`(32자 미만·예시값), 빈 `DATA_ENCRYPTION_KEY`,
+`SEED_ON_START=1`, 비밀번호가 아직 `demo1234`인 데모 계정 중 하나라도 있으면 **앱이 시작을 거부**한다.
+
+```bash
+APP_ENV=production
+SEED_ON_START=0                    # 데모 사무소·계정·매물을 만들지 않는다
+SIGNUP_ENABLED=0                   # 사무소 가입을 직접 받을 때만 1
+JWT_SECRET=<openssl rand -base64 48>
+DATA_ENCRYPTION_KEY=<openssl rand -base64 32>
+```
+
+새 DB에는 계정이 없으므로 첫 사무소와 관리자를 서버에서 만든다. 비밀번호는 명령줄 인자로 받지 않고 두 번 묻는다.
+처음 만든 사무소가 tenant 1이 되어 `PLATFORM_TENANT_ID`(기본 1)와 맞고, 법령·정책 같은 **공개 자료 업로드**는 이 사무소 관리자만 할 수 있다.
+
+```bash
+docker compose exec app python -m app.manage create-office --office "하늘공인중개사사무소" --name "홍길동" --email admin@example.com
+```
+
+그 뒤 관리자가 **사무소** 화면에서 중개사 계정을 만들고, 각자 상단바의 이름을 눌러 비밀번호를 바꾼다.
+
+#### 운영 데이터 초기 적재
+
+새 운영 DB는 비어 있다(시드의 `[샘플]` 문서는 운영에 넣지 않는다). 아래 명령 하나로 공용 정책 문서와 공공데이터를 채운다.
+다시 실행해도 같은 문서는 해시로 걸러지고 공공데이터는 갱신만 되므로, 실패한 항목이 있으면 그냥 다시 실행하면 된다.
+
+```bash
+docker compose exec app python -m app.manage bootstrap-public                 # 문서 + 공공데이터
+docker compose exec app python -m app.manage bootstrap-public --only documents  # 한쪽만
+```
+
+- 목록은 `backend/data/bootstrap/public.json`. 문서는 정책브리핑(korea.kr) 정책뉴스처럼 **본문이 페이지에 있는** 공식 자료를 URL로 적는다.
+  받을 때 페이지의 공공누리 표시를 확인해 `allowed_licenses`(기본 제1유형 출처표시)만 넣고, 제4유형(변경금지)이나 표시 없는 페이지는 건너뛴다.
+  본문이 첨부 HWP/PDF에만 있는 보도자료 페이지는 본문이 짧아 실패로 남는다 → PDF 직접 주소를 쓰거나 관리자 화면에서 올린다.
+- 공공데이터: `trades`·`rents`(법정동 5자리 코드 × 최근 N개월, 이번 달 제외), `buildings`(시군구·법정동), `subway_stations`, `complexes`(K-apt 단지코드).
+  단지코드는 k-apt.go.kr에서 찾거나 공공데이터포털 '공동주택 단지 목록제공 서비스'를 활용 신청한 뒤 적는다.
+- `bootstrap-public`의 기본 목록과 별도로 `rag-refresh`가 뉴스·정책을 회차 종료 3시간 뒤 다시 수집한다. 법령 MCP(`LAW_MCP_ENABLED=1`)는 주요 실무 질문을 약 하루마다 조회하고, 정책·법령 질문 때도 조회해 받은 조문을 공용 문서로 저장한다.
+- 매물·의뢰인·사무소 내부 자료는 각 사무소가 화면에서 등록한다.
+
+**주기 적재 (서버 cron)**: 새 달 실거래가·전월세와 목록에 추가한 문서를 받도록 매일 한 번 돌린다.
+같은 문서는 다시 넣지 않고 공공데이터는 갱신만 하므로 매일 돌려도 쌓이지 않는다.
+
+```bash
+crontab -e
+15 4 * * * /opt/junggae-mate/deploy/cron/refresh-public.sh >> /var/log/junggae-mate-refresh.log 2>&1
+```
+
+경로는 서버의 저장소 위치로 바꾼다. 새 정책 문서는 `public.json`에 URL을 더하고 커밋·`git pull`하면 다음 실행에 들어간다.
+
+**시연용 샘플 (선택)**: 수업·시연처럼 실제 매물 없이 화면을 보여 줘야 하면, 기존 사무소에 샘플 매물·의뢰인·고객·거래·사무소 자료를 넣는다.
+샘플은 모두 그 관리자가 담당하고 설명에 '시연용 샘플'이 붙는다. 공용 문서·공공데이터에는 섞지 않는다.
+서울 25개 구 지하철역 주변 매물 153건(매매·전세·월세, 아파트·오피스텔·빌라)도 함께 넣어 사무소 계정에 나눠 맡긴다. 단지 이름은 가상이고 가격은 구별 시세 수준 근사값이다. 이미 시연 샘플이 있는 사무소에 다시 실행하면 서울 전역 매물만 더한다.
+
+```bash
+docker compose exec app python -m app.manage seed-demo --email admin@example.com
+```
+
+적재 뒤에는 운영 골든셋으로 확인한다(운영 계정 비밀번호는 명령줄이 아니라 환경변수로).
+
+```bash
+EVAL_EMAIL=admin@example.com EVAL_PASSWORD='...' py scripts/eval_golden.py --base https://api-junggae-mate.kro.kr/api --golden eval/golden_qa_prod.json
+```
+
 그다음 화면에 API 주소를 알려 준다: `cd frontend && npx wrangler pages secret put API_URL --project-name junggae-mate` → `https://api-junggae-mate.kro.kr` 입력 후 `npm run deploy`.
 
 ## 구조
@@ -144,7 +234,8 @@ backend/
   app/rag.py              수집·청킹·임베딩, 권한 필터 → 하이브리드 검색 → 재정렬 → 근거 게이트
   app/chunking.py         법령(조문)/정책(절)/FAQ/사무소/기사별 청킹
   app/embedding.py        384차원 문자 n-gram 해싱 임베딩 (외부 의존 없음)
-  app/llm.py              Claude (선택). 실패하면 고객 자료 작성만 503
+  app/llm.py              아주LLM(FactChat, OpenAI 호환) / Anthropic(선택). 호출별 토큰 기록. 실패하면 고객 자료 작성만 503
+  app/law_mcp.py          법제처 공식 법령 MCP 클라이언트: 상황 검색 → 조문 → 시행 예정 개정을 법령 근거로
   app/public_data.py      실거래가 API 어댑터 (시간초과 + 회로 차단기)
   app/public_catalog.py   공공데이터포털 공통 키·페이지네이션·데이터셋 지원 현황
   app/public_sources.py   전월세·K-apt·건축물대장·지하철 정규화·멱등 저장·캐시 조회
@@ -177,10 +268,24 @@ e2e_app.py / test_workflow.py   브라우저 테스트
 
 ## LLM / 임베딩
 
-- `ANTHROPIC_API_KEY`가 없으면 문장 틀에 매물 데이터와 문서 조각을 채우는 **규칙 기반 작성기**로 동작합니다.
-- 키를 설정하면 Claude(`LLM_MODEL`, 기본 `claude-opus-5-5`)가 의견 문단을 씁니다. 이때도 출처 검증과 근거 게이트 항목은 서버가 결정론적으로 덧붙입니다.
-- 임베딩은 MVP용 해싱 임베딩입니다. 바꾸려면 `embedding.py`를 교체하고 문서를 다시 인덱싱합니다.
+- 생성 모델은 **아주LLM(FactChat) 게이트웨이**를 씁니다. OpenAI 호환 `/chat/completions`이며 `.env`에 `LLM_PROVIDER=factchat`, `FACTCHAT_BASE_URL`, `FACTCHAT_API_KEY`, `FACTCHAT_MODEL`(기본 `claude-sonnet-5-5`, 목록은 `{BASE_URL}/models`)을 넣습니다. ([API 확보 및 이용 조건](docs/API_ACCESS.md#4-아주llm-api-채택-결정))
+- LLM은 코드가 찾은 근거 안에서 문장만 다시 쓰고, 결과는 코드가 출처 id로 검증합니다. 질문 검색은 LLM이 실패하면 규칙 기반 답변으로 계속하고, 고객 자료 작성만 503을 돌려줍니다. `LLM_PROVIDER=none`이면 규칙 기반 작성기만 씁니다.
+- 호출마다 모델·토큰 수·응답 시간을 `llm_calls` 테이블에 남깁니다(질문 원문·고객 정보 없음). 이번 달 합계는 `GET /api/ai/usage`의 `llm_usage`에서 봅니다.
+- 선택적 Anthropic 어댑터(`LLM_PROVIDER=anthropic`)는 남아 있지만 MVP 운영 설정에는 넣지 않습니다. OpenAI 직접 API는 생성과 임베딩 모두 사용하지 않습니다.
+
+### 법령: 법제처 공식 법령 MCP
+
+- 정책·법령 질문이면 백엔드가 `https://www.law.go.kr/lawmcp`(인증키 없음, 읽기 전용)를 직접 불러 **상황 검색 → 조문 전문 → 시행 예정 개정**을 받습니다(`backend/app/law_mcp.py`). LLM이 도구를 고르지 않습니다.
+- 받은 조문은 공용 법령 문서로 저장돼 다른 근거와 똑같이 근거 게이트·출처 각주·원문 보기를 거칩니다. 인용한 조문에 시행 예정 개정이 있으면 "시행 이후 적용 여부 다시 확인"으로 표시됩니다.
+- 질문의 전화번호·이메일은 지우고 보냅니다. 서버가 느리거나 오류면 60초간 부르지 않고 DB 문서만으로 답합니다. 끄려면 `LAW_MCP_ENABLED=0`.
+- 법제처 REST API 키(`LAW_GO_KR_OC`)는 필요 없습니다. 임베딩은 현재 로컬 해싱 구현을 사용하며, 필요하면 BGE-M3로 변경하고 문서를 다시 인덱싱합니다.
+
+### 평가: 골든 Q&A
+
+- `eval/golden_qa.json`에 21문항이 있습니다. 법령 7, 정책 7, 사무소 3, 기사 1, 권한 경계 1, 근거 없음 2문항이며, 정답은 시드 문서와 법령 원문 기준입니다.
+- 앱을 띄운 뒤 `py scripts/eval_golden.py`를 실행하면 실제 `/api/search`에 질문합니다. 정답률·근거 적중률·근거 부족 응답률·게이트 판정 일치·권한 위반·응답 시간(평균·p95)·LLM 토큰을 출력하고, 문항별 결과는 `eval/results/`에 저장합니다.
+- 일부만 돌리려면 `--only law,policy` 또는 `--ids pol-04`를 씁니다. LLM이 켜져 있으면 문항마다 아주LLM 크레딧을 씁니다.
 
 ## 범위 밖
 
-React 재구현, Redis·Celery, 별도 벡터 DB, OpenTelemetry, Kubernetes, MCP 필수 연동, OCR(스캔 PDF는 업로드 시 오류), 유료 지도 API(OpenStreetMap 타일 사용), 알림(링크 열람 시 상담 기록에만 남음).
+React 재구현, Redis·Celery, 별도 벡터 DB, OpenTelemetry, Kubernetes, MCP 필수 연동, OCR(스캔 PDF는 업로드 시 오류), 지도 위 경로·길찾기(네이버 지도는 표시만 사용), 알림(링크 열람 시 상담 기록에만 남음).

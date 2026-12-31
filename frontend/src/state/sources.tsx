@@ -140,10 +140,10 @@ function SourceDrawer({ ev, onClose }: { ev: Evidence | null; onClose: () => voi
     return () => document.body.classList.remove("sheet-open");
   }, [ev, sheet]);
 
-  // 열리면 첫 버튼에 포커스
+  // 열리면(또는 데스크톱 패널이 휴대폰 시트로 바뀌면) 첫 버튼에 포커스
   useEffect(() => {
     if (ev) requestAnimationFrame(() => ref.current?.querySelector<HTMLElement>("button")?.focus());
-  }, [ev]);
+  }, [ev, sheet]);
 
   // Escape로 닫기 (어느 폭이든)
   useEffect(() => {
@@ -171,14 +171,24 @@ function SourceDrawer({ ev, onClose }: { ev: Evidence | null; onClose: () => voi
     return () => { document.removeEventListener("pointerdown", down); document.removeEventListener("click", click, true); };
   }, [ev, sheet, onClose]);
 
-  // 휴대폰 시트: Tab이 뒤 화면으로 빠져나가지 않게
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key !== "Tab" || !sheet || !ref.current) return;
-    const f = [...ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null);
-    if (!f.length) return;
-    if (e.shiftKey && document.activeElement === f[0]) { e.preventDefault(); f[f.length - 1].focus(); }
-    else if (!e.shiftKey && document.activeElement === f[f.length - 1]) { e.preventDefault(); f[0].focus(); }
-  };
+  // 휴대폰 시트: Tab이 뒤 화면으로 빠져나가지 않게. 문서 전체에서 받아, 포커스가 시트 밖에 있어도
+  // (이미 열린 같은 출처를 다시 누른 경우 등) 첫 Tab에 시트 안으로 데려온다
+  useEffect(() => {
+    if (!ev || !sheet) return;
+    const onKey = (e: KeyboardEvent) => {
+      const box = ref.current;
+      if (e.key !== "Tab" || !box) return;
+      const f = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((x) => x.offsetParent !== null);
+      if (!f.length) return;
+      const first = f[0], last = f[f.length - 1];
+      const active = document.activeElement;
+      if (!box.contains(active)) { e.preventDefault(); (e.shiftKey ? last : first).focus(); }
+      else if (e.shiftKey && active === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus(); }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [ev, sheet]);
 
   const motionProps = sheet
     ? {
@@ -205,7 +215,6 @@ function SourceDrawer({ ev, onClose }: { ev: Evidence | null; onClose: () => voi
           aria-label="출처"
           role={sheet ? "dialog" : "complementary"}
           aria-modal={sheet || undefined}
-          onKeyDown={onKeyDown}
           onPointerDown={(e) => {
             const t = e.target as HTMLElement;
             if (sheet && t.closest("[data-drag-handle]") && !t.closest("button, a")) drag.start(e);

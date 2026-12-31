@@ -65,12 +65,17 @@ const PUBLIC_CARDS: CardDef[] = [
   ] },
 ];
 
+const REFRESH_LABEL: Record<string, string> = {
+  "refresh:initial": "기본 자료", "refresh:news": "정책뉴스", "refresh:policy": "부처 브리핑",
+  "refresh:law": "법령", "refresh:index": "벡터 검색·인용 검사",
+};
 const isPublicJob = (j: Job) => j.kind === "trades" || j.kind.startsWith("public_data:");
 
 export default function PublicView(_: ViewProps) {
-  const jobs = useQuery({ queryKey: ["admin-jobs"], queryFn: () => api<Job[]>("GET", "/admin/jobs"), staleTime: 0 });
+  const jobs = useQuery({ queryKey: ["admin-jobs"], queryFn: () => api<Job[]>("GET", "/admin/jobs"), staleTime: 0, refetchInterval: 60000 });
   const refresh = () => { void jobs.refetch(); };
   const rows = jobs.data?.filter(isPublicJob);
+  const automatic = jobs.data?.filter((j) => j.kind.startsWith("refresh:"));
 
   return (
     <main id="view-public" className="view view-page public-admin">
@@ -79,6 +84,11 @@ export default function PublicView(_: ViewProps) {
         <button type="button" className="btn btn--sm" data-act="public-jobs-retry" onClick={refresh}>기록 새로고침</button>
       </header>
       <p className="public-intro">승인된 공공데이터포털 API를 서버 키로 수집합니다. API 키 값은 이 화면에 표시하거나 브라우저로 전송하지 않습니다.</p>
+      <section className="job-sec" aria-label="자료실 자동 수집">
+        <div className="sec-h"><h2>자료실 자동 수집</h2><span className="muted">1분마다 기록 갱신</span></div>
+        {automatic && (automatic.length ? <JobList rows={automatic} /> :
+          <p className="empty-box">최근 50개 작업에 자동 수집 기록이 없습니다.</p>)}
+      </section>
       <div className="collect-grid">
         {PUBLIC_CARDS.map((card) => <CollectCard key={card.id} card={card} />)}
       </div>
@@ -109,7 +119,7 @@ function JobList({ rows }: { rows: Job[] }) {
           const [cls, word] = j.status === "done" ? ["pill--ok", "완료"] : j.status === "failed" ? ["pill--warn", "실패"] : ["pill--neutral", "진행 중"];
           return (
             <motion.li key={j.id} {...fadeUp} exit={undefined}>
-              <span className="job-kind">{PUBLIC_LABEL[j.kind] || j.kind}</span>
+              <span className="job-kind">{REFRESH_LABEL[j.kind] || PUBLIC_LABEL[j.kind] || j.kind}</span>
               <span className={`pill ${cls} job-state`}>{word}</span>
               <span className="job-detail">{j.detail || "-"}</span>
               <time className="job-time">{dateTime(j.finished_at || j.created_at) || "-"}</time>

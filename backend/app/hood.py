@@ -176,7 +176,8 @@ def usage(conn, user, days: int = 14) -> dict:
         "with_listings": sum(1 for r in month if r["listings"]),
         "avg_sources": round(cited / len(month), 1) if month else None,
         "reports_from_answers": reports,
-        "llm_answers": sum(1 for r in month if r["generator"] == "anthropic"),
+        "llm_answers": sum(1 for r in month if r["generator"] not in ("template", None)),
+        "llm_usage": llm_usage(conn, user.tenant_id, month_start),
         "daily": daily,
         "by_user": sorted(({"name": k, "count": v} for k, v in by_user.items()), key=lambda x: -x["count"]),
         "by_source_type": [{"type": k, "count": v} for k, v in sorted(by_type.items(), key=lambda kv: -kv[1])],
@@ -199,6 +200,35 @@ def _trace_summary(conn, tenant_id: int, month_start) -> dict:
             "latency_p95_ms": lat[min(len(lat) - 1, int(len(lat) * 0.95))] if lat else None,
             "stale_answers": sum(1 for r in rows if r["stale_count"]),
             "by_route": sorted(({"route": k, "count": v} for k, v in by_route.items()), key=lambda x: -x["count"])}
+
+
+# ---------- LLM 호출 기록 (요청 1건당 비용 산출용) ----------
+
+def record_llm_calls(conn, user, purpose: str, calls: list[dict]) -> None:
+    """llm.usage_scope()로 모은 호출을 남긴다. 질문 원문·고객 정보는 넣지 않는다 (모델·토큰 수·응답 시간만)."""
+    for c in calls:
+        conn.execute(
+            """INSERT INTO llm_calls (tenant_id, user_id, purpose, provider, model, prompt_tokens, completion_tokens,
+                                      latency_ms, ok) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+            (user.tenant_id, user.id, purpose, c["provider"], c["model"], c.get("prompt_tokens"),
+             c.get("completion_tokens"), c["latency_ms"], c["ok"]))
+
+
+def llm_usage(conn, tenant_id: int, month_start) -> dict:
+    """이번 달 LLM 호출 수·토큰 합계와 요청 1건당 평균 토큰 (목적·모델별)."""
+    rows = conn.execute(
+        """SELECT purpose, model, count(*)::int AS calls, count(*) FILTER (WHERE NOT ok)::int AS failed,
+                  COALESCE(sum(prompt_tokens), 0)::int AS prompt_tokens,
+                  COALESCE(sum(completion_tokens), 0)::int AS completion_tokens,
+                  round(avg(prompt_tokens))::int AS avg_prompt_tokens,
+                  round(avg(completion_tokens))::int AS avg_completion_tokens,
+                  round(avg(latency_ms))::int AS avg_latency_ms
+           FROM llm_calls WHERE tenant_id = %s AND (created_at AT TIME ZONE 'Asia/Seoul')::date >= %s
+           GROUP BY purpose, model ORDER BY calls DESC""", (tenant_id, month_start)).fetchall()
+    return {"calls": sum(r["calls"] for r in rows),
+            "prompt_tokens": sum(r["prompt_tokens"] for r in rows),
+            "completion_tokens": sum(r["completion_tokens"] for r in rows),
+            "by_purpose_model": rows}
 
 
 # ---------- 보고서 (고객 자료 목록) ----------

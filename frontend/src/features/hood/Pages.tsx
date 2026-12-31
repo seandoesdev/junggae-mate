@@ -90,7 +90,7 @@ export function ReportsPage({ state }: { state?: string }) {
 type Settings = {
   source_types: string[]; detail_count: number; near_miss: boolean; monthly_limit: number | null;
   updated_at: string | null; updated_by: string | null; month_used: number; can_edit: boolean;
-  llm: { enabled: boolean; model: string | null };
+  llm: { enabled: boolean; provider?: string | null; model: string | null };
 };
 
 const TYPES: [string, string, string][] = [
@@ -175,8 +175,8 @@ export function SettingsPage() {
           <div className="set-p">
             <p style={{ margin: 0 }}>
               {s.llm.enabled
-                ? `Claude (${s.llm.model})가 찾은 출처 안에서 문장을 다듬고, 출처 없는 문장은 확인할 사항으로 돌립니다.`
-                : "규칙 기반 문장틀로 씁니다. ANTHROPIC_API_KEY를 넣으면 Claude가 같은 출처 안에서 문장을 다듬습니다."}
+                ? `${s.llm.provider === "factchat" ? "아주LLM" : "LLM"} (${s.llm.model})이 찾은 출처 안에서 문장을 다듬고, 출처 없는 문장은 확인할 사항으로 돌립니다.`
+                : "규칙 기반 문장틀로 씁니다. 서버 .env에 LLM_PROVIDER=factchat과 아주LLM 키를 넣으면 같은 출처 안에서 문장을 다듬습니다."}
             </p>
           </div>
         </div>

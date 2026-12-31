@@ -12,3 +12,6 @@ node_modules/
 cloudflare-api-token.txt
 *-token.txt
 *.token
+
+# 골든 Q&A 평가 실행 결과 (scripts/eval_golden.py)
+eval/results/
