@@ -119,14 +119,15 @@ def change_stage(conn, user, deal: dict, stage: str, reason: str | None) -> tupl
 
 # ---------- 매물별 확인할 사항 (문서 근거 검색) ----------
 
-def _find(conn, tenant_id: int, query: str, region: str | None, *, types=None, must: str | None = None, k: int = 6):
-    hits = rag.search(conn, tenant_id, query, region=region, k=k)
+def _find(conn, tenant_id: int, query: str, region: str | None, *, version: tuple, types=None, must: str | None = None, k: int = 6):
+    hits = rag.search_cached(conn, tenant_id, query, version=version, region=region, k=k)
     return [h for h in hits if (not types or h["source_type"] in types) and (not must or must in h["text"])]
 
 
 def listing_checks(conn, user, listing: dict) -> list[dict]:
     """매물의 가격·지역·거래 단계에 맞는 확인 항목을 만들고, 자료실 문서에서 출처를 찾아 붙인다."""
     region = drafting.region_of(listing["district"])
+    version = rag.index_version(conn, user.tenant_id)
     items: list[dict] = []
 
     def add(key: str, text: str, level: str, hits: list[dict], evidence: dict | None = None):
@@ -135,13 +136,13 @@ def listing_checks(conn, user, listing: dict) -> list[dict]:
 
     if listing["stage"] in ("contract", "done"):
         add("report", "계약일부터 30일 이내 실거래 신고 (매도·매수인 공동)", "urgent",
-            _find(conn, user.tenant_id, "매매계약 체결일부터 30일 이내 신고", region, types={"law"}, must="30일")[:1])
+            _find(conn, user.tenant_id, "매매계약 체결일부터 30일 이내 신고", region, version=version, types={"law"}, must="30일")[:1])
     add("registry", "등기사항증명서로 권리관계(근저당·가압류 등) 확인", "normal",
-        _find(conn, user.tenant_id, "등기사항증명서 권리관계 확인 근거자료 제시", region, must="등기사항증명서")[:2])
+        _find(conn, user.tenant_id, "등기사항증명서 권리관계 확인 근거자료 제시", region, version=version, must="등기사항증명서")[:2])
     add("building", "건축물대장으로 위반건축물·사용승인일 확인", "normal",
-        _find(conn, user.tenant_id, "건축물대장 위반건축물 사용승인일 확인", region, must="건축물대장")[:1])
+        _find(conn, user.tenant_id, "건축물대장 위반건축물 사용승인일 확인", region, version=version, must="건축물대장")[:1])
 
-    hits = _find(conn, user.tenant_id, "생애최초 주택 구입 지원 대상 주택가격 시행일", region, types={"policy", "news"})
+    hits = _find(conn, user.tenant_id, "생애최초 주택 구입 지원 대상 주택가격 시행일", region, version=version, types={"policy", "news"})
     gate = rag.evidence_gate(hits, as_of=date.today(), policy_question=True)
     policy = [h for h in hits if h["source_type"] == "policy" and "주택가격" in h["text"]]
     if policy:
@@ -159,7 +160,7 @@ def listing_checks(conn, user, listing: dict) -> list[dict]:
                     add("first_home_effective", f"생애최초 지원은 {f['effective_date']}부터 시행. 그 전 신청은 대상 아님",
                         "warn", cited[:1], gate["evidence"])
 
-    school = _find(conn, user.tenant_id, f"{listing['complex_name']} 배정 학교 학구도", region, types={"office"}, must=listing["complex_name"])
+    school = _find(conn, user.tenant_id, f"{listing['complex_name']} 배정 학교 학구도", region, version=version, types={"office"}, must=listing["complex_name"])
     sent = drafting.sentence_with(school[0]["text"], listing["complex_name"]) if school else None
     if sent:
         add("school", sent.rstrip("."), "normal", school[:1])

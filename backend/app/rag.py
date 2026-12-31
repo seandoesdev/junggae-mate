@@ -1,5 +1,7 @@
 """문서 근거 경로(경로 B): 수집 → 청킹 → 임베딩 → 권한 필터 → 하이브리드 검색 → 재정렬 → 근거 게이트."""
 import hashlib
+import threading
+from collections import OrderedDict
 from datetime import date
 from collections.abc import Iterable, Mapping
 from typing import Any
@@ -80,7 +82,9 @@ def ingest_document(conn, *, tenant_id: int | None, source_type: str, title: str
 
 # ---------- 검색 ----------
 
+# 유사도 계산(특히 word_similarity)이 비싸므로 조각마다 한 번만 한다. MATERIALIZED가 없으면 정렬식에서 한 번 더 계산된다.
 _SEARCH_SQL = """
+WITH scored AS MATERIALIZED (
 SELECT c.id, c.document_id, c.location, c.text, d.title, d.publisher, d.source_type, d.published_at,
        d.effective_date, d.region, d.url, d.facts,
        1 - (c.embedding <=> %(qv)s::vector) AS vscore,
@@ -92,8 +96,8 @@ WHERE (c.tenant_id IS NULL OR c.tenant_id = %(tenant)s)          -- 검색 전�
   AND d.published_at <= %(as_of)s
   AND d.embed_model = %(embed_model)s
   AND (%(source_types)s::text[] IS NULL OR d.source_type = ANY(%(source_types)s::text[]))
-ORDER BY 0.6 * (1 - (c.embedding <=> %(qv)s::vector)) + 0.4 * word_similarity(%(qt)s, c.text) DESC
-LIMIT 30
+)
+SELECT * FROM scored ORDER BY 0.6 * vscore + 0.4 * kscore DESC LIMIT 30
 """
 
 
@@ -130,6 +134,35 @@ def search(conn, tenant_id: int, query: str, *, region: str | None = None, as_of
         if len(out) >= k:
             break
     return out
+
+
+_CACHE_MAX = 512
+_cache: OrderedDict[tuple, list[dict]] = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def index_version(conn, tenant_id: int) -> tuple:
+    """이 사무소가 볼 수 있는 문서 목록의 지문. 문서는 추가·삭제만 되고 id를 다시 쓰지 않으므로, 목록이 바뀌면 값도 바뀐다."""
+    r = conn.execute("""SELECT count(*) AS n, COALESCE(max(id), 0) AS last, COALESCE(sum(id), 0) AS total
+                        FROM documents WHERE tenant_id IS NULL OR tenant_id = %s""", (tenant_id,)).fetchone()
+    return r["n"], r["last"], int(r["total"])
+
+
+def search_cached(conn, tenant_id: int, query: str, *, version: tuple, region: str | None = None, k: int = 6) -> list[dict]:
+    """정해진 문장으로 되풀이하는 검색용. 문서 목록(version)과 날짜가 그대로면 앞서 찾은 결과를 다시 쓴다."""
+    today = date.today()
+    key = (tenant_id, query, region, k, today, version)
+    with _cache_lock:
+        hits = _cache.get(key)
+        if hits is not None:
+            _cache.move_to_end(key)
+    if hits is None:
+        hits = search(conn, tenant_id, query, region=region, as_of=today, k=k)
+        with _cache_lock:
+            _cache[key] = hits
+            while len(_cache) > _CACHE_MAX:
+                _cache.popitem(last=False)
+    return [dict(h) for h in hits]  # 받은 쪽에서 고쳐도 보관한 결과는 그대로
 
 
 def to_evidence(hit: dict) -> dict[str, Any]:

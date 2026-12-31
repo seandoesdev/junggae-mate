@@ -440,6 +440,22 @@ def test_agent_documents_feed_search(client, kim, park, other, L):
     assert client.delete(f"/api/documents/{r.json()['id']}", headers=kim).status_code == 200
 
 
+def test_listing_checks_follow_document_changes(client, kim, other, L):
+    """상세의 검색 결과는 다시 쓰지만, 문서를 넣거나 지우면 바로 반영되고 다른 사무소에는 섞이지 않는다"""
+    def school(headers, lid):
+        return next(c for c in client.get(f"/api/listings/{lid}", headers=headers).json()["checks"] if c["key"] == "school")
+    theirs = client.get("/api/listings", headers=other).json()["items"][0]["id"]
+    before, theirs_before = school(kim, L["F"]), school(other, theirs)
+    assert before["sources"] == [] and school(kim, L["F"]) == before
+    doc = client.post("/api/documents", headers=kim, json={
+        "title": "도화현대 학교 확인", "text": "도화현대 아파트는 2026년 학구도 기준 마포초 배정 구역입니다."}).json()["id"]
+    added = school(kim, L["F"])
+    assert "마포초" in added["text"] and added["sources"][0]["document_id"] == doc
+    assert school(other, theirs) == theirs_before
+    assert client.delete(f"/api/documents/{doc}", headers=kim).status_code == 200
+    assert school(kim, L["F"]) == before
+
+
 def test_search_review_regressions(client, kim, C):
     from app.assistant import normalize_region, parse_query
     stations, complexes = ["공덕역", "마포역", "애오개역"], ["마포한강뷰", "공덕자이", "마포한신"]
